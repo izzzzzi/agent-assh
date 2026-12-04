@@ -59,15 +59,19 @@ When the work is done, close the session: `assh session close -s SID`.
 
 ## Files and one-off commands
 
-These take `-H HOST -u USER` (plus `-i KEY`, `-p`, `-J`), not a `sid`. Pass the
-`identity` that `connect` returned as `-i`.
+Connection settings come from `-H HOST -u USER` (plus `-i KEY`, `-p`, `-J`) —
+pass the `identity` that `connect` returned as `-i` — or, on `transfer` only,
+from `-s SID`, which reuses the session's host/user/port/key/jump. `-s` does not
+share the session's shell; every transfer opens its own connection. An explicit
+connection flag overrides the session's value. `assh exec` takes only the `-H`
+form.
 
 | Task | Command |
 | --- | --- |
-| Read a text file | `assh transfer read -H HOST -u USER --path FILE`, then `assh read --id OUTPUT_ID` |
-| Upload / download | `assh transfer put -H HOST -u USER LOCAL REMOTE` / `assh transfer get -H HOST -u USER REMOTE LOCAL` |
-| List / stat | `assh transfer list -H HOST -u USER --path DIR` / `assh transfer stat ... --path FILE` |
-| Sync a directory | `assh transfer sync --direction push --source SRC --dest DST -H HOST -u USER` (`pull` for the other way) |
+| Read a text file | `assh transfer read -s SID --path FILE`, then `assh read --id OUTPUT_ID` |
+| Upload / download | `assh transfer put -s SID LOCAL REMOTE` / `assh transfer get -s SID REMOTE LOCAL` |
+| List / stat | `assh transfer list -s SID --path DIR` / `assh transfer stat ... --path FILE` |
+| Sync a directory | `assh transfer sync --direction push --source SRC --dest DST -s SID` (`pull` for the other way) |
 | One command, no session | `assh exec -H HOST -u USER -- "cmd"`, then `assh read --id OUTPUT_ID` |
 
 ## Errors

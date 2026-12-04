@@ -66,10 +66,48 @@ func commandSubstitutionScripts(segment string) []string {
 	return scripts
 }
 
+// dollarCommandSubstitution finds the matching close paren of a $( or <(
+// substitution. Parens inside single or double quotes do not count — the shell
+// treats them literally there — and a backslash escape (outside single quotes)
+// hides the next character, so `$(echo ")"; rm -rf /)` does not close early at
+// the quoted `)`.
 func dollarCommandSubstitution(value string, start int) (string, int, bool) {
 	depth := 1
+	var quote byte
+	escaped := false
 	for i := start; i < len(value); i++ {
-		switch value[i] {
+		c := value[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			switch quote {
+			case 0:
+				quote = '"'
+			case '"':
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' && quote == 0 {
+			quote = '\''
+			continue
+		}
+		if quote != 0 {
+			continue
+		}
+		switch c {
 		case '(':
 			depth++
 		case ')':

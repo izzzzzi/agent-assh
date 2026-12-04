@@ -1,6 +1,9 @@
 package forward
 
 import (
+	"crypto/sha256"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -24,8 +27,18 @@ type Spec struct {
 	Dynamic       []string
 }
 
+// ControlSocketPath locates the ssh control socket inside the state dir.
+// Unix socket paths are limited to ~104 bytes on macOS (sun_path), so a long
+// state dir or session name falls back to a short hashed path in the system
+// temp dir — a socket that does not fit would make every forward fail to
+// start with a cryptic "bad address" error.
 func ControlSocketPath(baseDir string, name string) string {
-	return filepath.Join(baseDir, "forward", "sockets", name+".sock")
+	path := filepath.Join(baseDir, "forward", "sockets", name+".sock")
+	if len(path) <= 96 {
+		return path
+	}
+	sum := sha256.Sum256([]byte(baseDir + ":" + name))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("assh-fwd-%x.sock", sum[:8]))
 }
 
 func StartArgs(spec Spec) []string {
@@ -84,7 +97,7 @@ func commonArgs(spec Spec) []string {
 	if spec.Batch {
 		args = append(args, "-o", "BatchMode=yes")
 	}
-	if value := strictHostKeyChecking(spec.HostKeyPolicy); value != "" {
+	if value := transport.StrictHostKeyChecking(spec.HostKeyPolicy); value != "" {
 		args = append(args, "-o", "StrictHostKeyChecking="+value)
 	}
 	return args
@@ -95,17 +108,4 @@ func target(user string, host string) string {
 		return host
 	}
 	return user + "@" + host
-}
-
-func strictHostKeyChecking(policy string) string {
-	switch policy {
-	case "accept-new":
-		return "accept-new"
-	case "strict":
-		return "yes"
-	case "no-check":
-		return "no"
-	default:
-		return ""
-	}
 }

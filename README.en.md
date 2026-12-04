@@ -74,7 +74,7 @@ assh session exec -s f7a2b3c4 -- "pwd"
 assh session read -s f7a2b3c4 --seq 1 --limit 50
 ```
 
-`transfer` and `exec` address a host, not a session: pass them `-H`, `-u` and the `identity` from the connect response as `-i`.
+`exec` addresses a host: pass it `-H`, `-u` and the `identity` from the connect response as `-i`. `transfer` accepts either the same `-H` form or `-s SID`, which reuses the session's host/user/port/key/jump (an explicitly passed flag overrides the session value; the session shell is not shared — every transfer opens its own connection).
 
 For scripts delivered through heredoc/stdin, use the explicit bounded mode (up to 4 MiB):
 
@@ -220,7 +220,7 @@ OpenCode: Use `assh connect-info` for provider server-info blocks and `assh sess
 - If key login works, `connect` does not read the password env var.
 - Password values are not written to audit logs. Command text is not written there either; audit entries hold command hashes. The local session transcript does keep command text, so do not inline secrets in commands.
 - Output is redacted by default into `[REDACTED:type]`, with `"redacted":true` in JSON: AWS keys, JWTs, bearer tokens, PEM keys, provider tokens (`ghp_`, `xoxb-`, `sk-`), URL passwords, and `*password*`/`*secret*`/`*token*`/`*api_key*` assignments. This is best-effort hygiene, **not** a security boundary. `--no-redact` (on `exec`, `session read`, `session job-status`, `transfer read`) disables it.
-- `session exec`, `session exec-async`, `exec` and `fleet exec` run a classifier that blocks clearly destructive commands: `rm -r`, `rm` on system paths, `find ... -delete`, `mkfs`, `wipefs`, dangerous `dd`, recursive permission changes and redirects into system paths. `transfer rm` refuses system paths.
+- `session exec`, `session exec-async`, `exec` and `fleet exec` run a classifier that blocks clearly destructive commands: `rm -r`, `rm` on system paths, `find ... -delete`, `mkfs`, `wipefs`, dangerous `dd`, recursive permission changes and redirects into system paths. `transfer rm` refuses system paths, and with `--recursive` it also refuses user data trees (`/home`, `/opt`, `/srv`, `/root`); recursive cleanup of scratch locations like `/tmp` is allowed.
 - Only `session exec` accepts `--confirm-danger` for an intentional run. `exec`, `exec-async` and `fleet exec` deliberately have no such flag: open a session and use `assh session exec --confirm-danger`. Multi-host destructive execution is intentionally impossible.
 - The classifier matches patterns. It does not look inside scripts passed with `--stdin` or into interpreters, and it does not classify `docker rm`, `DROP DATABASE`, `git reset --hard` and similar. Treat it as a guard against accidents; the remote account's privileges are the real boundary.
 - Declarative safety policy: operators can add denied commands in `~/.config/assh/safety.rules` (one command name per line). The file only **adds** denials and never relaxes built-in rules; it must be mode `0600` and owned by the current user, or loading fails closed (`safety_policy_invalid`).

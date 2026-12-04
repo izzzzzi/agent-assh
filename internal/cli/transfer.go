@@ -46,6 +46,7 @@ func newTransferGetCommand() *cobra.Command {
 
 func newTransferLeafCommand(use string, direction transport.SCPDirection) *cobra.Command {
 	ssh := defaultSSHOptions()
+	var sid string
 	cmd := &cobra.Command{
 		Use:           use + " SOURCE DEST",
 		SilenceUsage:  true,
@@ -57,76 +58,100 @@ func newTransferLeafCommand(use string, direction transport.SCPDirection) *cobra
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			source := args[0]
-			destination := args[1]
-
-			resolveTransferEndpoints(&ssh, &source, &destination, direction)
-			if ssh.Host == "" {
-				return writeInvalidArgs(cmd, "host required", transferHostHint(use, direction))
+			if err := applySessionTarget(cmd, &ssh, sid); err != nil {
+				return err
 			}
-			if err := ssh.validate(true); err != nil {
-				return writeInvalidArgs(cmd, err.Error(), "")
-			}
-
-			bytes, err := transferSizeBefore(direction, source)
-			if err != nil {
-				return writeInvalidArgs(cmd, err.Error(), "")
-			}
-
-			ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(ssh.TimeoutSecond)*time.Second)
-			defer cancel()
-
-			// Create the destination parent directory before scp: scp refuses
-			// to upload into a missing directory ("dest open: No such file or
-			// directory"). A trailing-slash destination is treated as a
-			// directory, so it is created itself and the file lands inside it.
-			if direction == transport.Upload {
-				if parent, ok := remoteUploadParent(destination); ok {
-					mkdirResult := runSSH(ctx, ssh.command(), remoteMkdirCommand(parent))
-					if code := sshResultErrorCode(ctx.Err(), mkdirResult); code != "" {
-						return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), mkdirResult), "")
-					}
-					if mkdirResult.ExitCode != 0 {
-						return writeError(cmd, "mkdir_failed",
-							strings.TrimSpace(string(mkdirResult.Stderr)),
-							"could not create remote destination directory")
-					}
-				}
-			} else if parent := filepath.Dir(destination); parent != "." && parent != string(filepath.Separator) {
-				if err := os.MkdirAll(parent, 0o755); err != nil {
-					return writeError(cmd, "transfer_failed", err.Error(), "")
-				}
-			}
-
-			result := runSCP(ctx, scpCommandFromSSHOptions(ssh), source, destination, direction)
-			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
-				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
-			}
-			if result.Err != nil || result.ExitCode != 0 {
-				return writeError(cmd, "transfer_failed", sshResultErrorMessage(ctx.Err(), result), "")
-			}
-
-			if direction == transport.Download {
-				bytes, err = localFileSize(destination, "local destination")
-				if err != nil {
-					return writeError(cmd, "transfer_failed", err.Error(), "")
-				}
-			}
-			writeAudit("transfer_"+use, "", ssh.Host, ssh.User, "transfer "+use,
-				result.ExitCode, countLines(result.Stdout), countLines(result.Stderr))
-
-			return writeJSON(cmd, response.OK{
-				"ok":          true,
-				"host":        ssh.Host,
-				"user":        ssh.User,
-				"source":      source,
-				"destination": destination,
-				"bytes":       bytes,
-			})
+			return runTransferLeaf(cmd, ssh, sid, use, args[0], args[1], direction)
 		},
 	}
 	bindSSHOptions(cmd, &ssh, standardSSHOptionFlags())
+	cmd.Flags().StringVarP(&sid, "sid", "s", "", "use connection settings from a registered session")
 	return cmd
+}
+
+// runTransferLeaf runs a put/get transfer once the flags and the optional
+// --sid retargeting have been applied to the ssh options.
+func runTransferLeaf(cmd *cobra.Command, ssh sshOptions, sid, use, source, destination string,
+	direction transport.SCPDirection) error {
+	// With --sid the host comes from the registry entry, so the scp form
+	// `[user@]host:path` is not consulted: a colon in either path stays part
+	// of the path.
+	if sid == "" {
+		resolveTransferEndpoints(&ssh, &source, &destination, direction)
+	}
+	if ssh.Host == "" {
+		return writeInvalidArgs(cmd, "host required", transferHostHint(use, direction))
+	}
+	if err := ssh.validate(true); err != nil {
+		return writeInvalidArgs(cmd, err.Error(), "")
+	}
+
+	bytes, err := transferSizeBefore(direction, source)
+	if err != nil {
+		return writeInvalidArgs(cmd, err.Error(), "")
+	}
+
+	ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(ssh.TimeoutSecond)*time.Second)
+	defer cancel()
+
+	if err := prepareTransferDestination(ctx, cmd, ssh, direction, destination); err != nil {
+		return err
+	}
+
+	result := runSCP(ctx, scpCommandFromSSHOptions(ssh), source, destination, direction)
+	if code := sshResultErrorCode(ctx.Err(), result); code != "" {
+		return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
+	}
+	if result.Err != nil || result.ExitCode != 0 {
+		return writeError(cmd, "transfer_failed", sshResultErrorMessage(ctx.Err(), result), "")
+	}
+
+	if direction == transport.Download {
+		bytes, err = localFileSize(destination, "local destination")
+		if err != nil {
+			return writeError(cmd, "transfer_failed", err.Error(), "")
+		}
+	}
+	writeAudit("transfer_"+use, "", ssh.Host, ssh.User, "transfer "+use,
+		result.ExitCode, countLines(result.Stdout), countLines(result.Stderr))
+
+	return writeJSON(cmd, response.OK{
+		"ok":          true,
+		"host":        ssh.Host,
+		"user":        ssh.User,
+		"source":      source,
+		"destination": destination,
+		"bytes":       bytes,
+	})
+}
+
+// prepareTransferDestination creates the directory scp needs at the
+// destination end: the remote parent directory before an upload, the local
+// parent directory before a download.
+func prepareTransferDestination(ctx context.Context, cmd *cobra.Command, ssh sshOptions,
+	direction transport.SCPDirection, destination string) error {
+	// Create the destination parent directory before scp: scp refuses
+	// to upload into a missing directory ("dest open: No such file or
+	// directory"). A trailing-slash destination is treated as a
+	// directory, so it is created itself and the file lands inside it.
+	if direction == transport.Upload {
+		if parent, ok := remoteUploadParent(destination); ok {
+			mkdirResult := runSSH(ctx, ssh.command(), remoteMkdirCommand(parent))
+			if code := sshResultErrorCode(ctx.Err(), mkdirResult); code != "" {
+				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), mkdirResult), "")
+			}
+			if mkdirResult.ExitCode != 0 {
+				return writeError(cmd, "mkdir_failed",
+					strings.TrimSpace(string(mkdirResult.Stderr)),
+					"could not create remote destination directory")
+			}
+		}
+	} else if parent := filepath.Dir(destination); parent != "." && parent != string(filepath.Separator) {
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return writeError(cmd, "transfer_failed", err.Error(), "")
+		}
+	}
+	return nil
 }
 
 // resolveTransferEndpoints accepts the scp form `[user@]host:path` on the remote

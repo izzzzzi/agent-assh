@@ -12,6 +12,27 @@ import (
 	"github.com/izzzzzi/agent-assh/internal/remote"
 )
 
+// InstallTmuxRemoteCommand returns the shell snippet that installs tmux using
+// whichever package manager the remote host has. It is shared by `session
+// open --install-tmux` and the connect bootstrap so both paths install tmux in
+// exactly the same way.
+func InstallTmuxRemoteCommand() string {
+	return "if command -v apt >/dev/null 2>&1; then " +
+		"sudo -n apt update >/dev/null 2>&1 && sudo -n apt install -y tmux || " +
+		"{ echo tmux_install_failed >&2; exit 1; }; " +
+		"elif command -v dnf >/dev/null 2>&1; then " +
+		"sudo -n dnf install -y tmux || { echo tmux_install_failed >&2; exit 1; }; " +
+		"elif command -v yum >/dev/null 2>&1; then " +
+		"sudo -n yum install -y tmux || { echo tmux_install_failed >&2; exit 1; }; " +
+		"elif command -v apk >/dev/null 2>&1; then " +
+		"sudo -n apk add tmux || { echo tmux_install_failed >&2; exit 1; }; " +
+		"elif command -v pacman >/dev/null 2>&1; then " +
+		"sudo -n pacman -Sy --noconfirm tmux || { echo tmux_install_failed >&2; exit 1; }; " +
+		"elif command -v brew >/dev/null 2>&1; then " +
+		"brew install tmux || { echo tmux_install_failed >&2; exit 1; }; " +
+		"else echo tmux_missing >&2; exit 127; fi"
+}
+
 type Metadata struct {
 	CreatedBy  string    `json:"created_by"`
 	SID        string    `json:"sid"`

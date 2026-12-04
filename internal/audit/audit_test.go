@@ -173,3 +173,66 @@ func TestReadFailedExcludesZeroExitCodeAndIncludesNonZero(t *testing.T) {
 		t.Fatalf("unexpected events: %#v", got)
 	}
 }
+
+func TestWriteRotatesAtMaxFileSize(t *testing.T) {
+	old := maxAuditFileBytes
+	t.Cleanup(func() { maxAuditFileBytes = old })
+	maxAuditFileBytes = 100
+
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	for i := 0; i < 5; i++ {
+		if err := Write(path, Event{Action: "exec", Host: "a.example", ExitCode: i}); err != nil {
+			t.Fatalf("Write() error = %v", err)
+		}
+	}
+
+	backup, err := os.Stat(path + ".1")
+	if err != nil {
+		t.Fatalf("expected rotated backup: %v", err)
+	}
+	if backup.Size() == 0 {
+		t.Fatalf("rotated backup is empty")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("expected fresh audit file: %v", err)
+	}
+	if info.Size() >= backup.Size() {
+		t.Fatalf("fresh audit file (%d) should be smaller than rotated backup (%d)", info.Size(), backup.Size())
+	}
+}
+
+func TestReadLastStreamsLargeFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	const total = 2000
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	for i := 0; i < total; i++ {
+		event := Event{Action: "exec", Host: "a.example", ExitCode: i}
+		data, err := json.Marshal(event)
+		if err != nil {
+			t.Fatalf("Marshal() error = %v", err)
+		}
+		if _, err := file.Write(append(data, '\n')); err != nil {
+			t.Fatalf("Write() error = %v", err)
+		}
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	got, err := Read(path, Filter{Last: 3})
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("Read() returned %d events, want 3", len(got))
+	}
+	for i, event := range got {
+		if event.ExitCode != total-3+i {
+			t.Fatalf("event %d has ExitCode %d, want %d", i, event.ExitCode, total-3+i)
+		}
+	}
+}

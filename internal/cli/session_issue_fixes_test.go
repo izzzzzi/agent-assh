@@ -11,7 +11,7 @@ import (
 
 func TestExecAsyncJobRunsUnderBashFirst(t *testing.T) {
 	cmd := execAsyncRemoteCommand("abcdef12", "assh_abcdef12", "job_abcdef12_1",
-		"source /root/.bashrc && echo hi")
+		"source /root/.bashrc && echo hi", 3600)
 	if !strings.Contains(cmd, "if command -v bash >/dev/null 2>&1; then bash") {
 		t.Fatalf("missing bash-first runner: %s", cmd)
 	}

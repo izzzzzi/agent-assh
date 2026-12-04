@@ -1,9 +1,16 @@
 # assh transfer
 
-Every command takes `-H HOST -u USER` and optionally `-i KEY`, `-p PORT`,
-`-J JUMP`. Without `-u` the user is `root`. Pass the `identity` from the
-`connect` response as `-i`. A leading `~/` in a remote path expands to the
+Connection settings come from `-H HOST -u USER` and optionally `-i KEY`,
+`-p PORT`, `-J JUMP` — or from `-s SID`, which reuses a registered session's
+host, user, port, key, jump host, host-key policy and PTY setting. `-s` does
+not share the session's shell: every transfer still opens its own connection.
+An explicitly passed connection flag overrides the session's value. Without
+`-u` the user is `root`. Pass the `identity` from the `connect` response as
+`-i` when not using `-s`. A leading `~/` in a remote path expands to the
 remote home.
+
+The examples below use `-H HOST -u USER`; replace it with `-s SID` when the
+host already has a session.
 
 ## Read a text file
 
@@ -52,6 +59,12 @@ assh transfer rm -H HOST -u USER --path /tmp/old --recursive
 `list` returns every entry of the directory inline: for a large directory run
 `ls | head` through `session exec` instead. `list` and `stat` need GNU
 `find`/`stat` on the host.
+
+`rm` has no `--confirm-danger`: anything the classifier marks destructive is
+refused outright. Recursive removal still works for scratch trees such as
+`/tmp/old`, but recursion into system or user data trees (`/etc`, `/var`,
+`/home`, `/opt`, `/srv`, `/root`) is refused — escalate those to
+`session exec --confirm-danger` after asking the user.
 
 ## Errors
 

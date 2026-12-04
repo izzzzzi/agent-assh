@@ -28,16 +28,29 @@ func resolveSSHConfig(alias string) (sshConfigEntry, bool) {
 	}
 
 	// ssh -G resolves the effective config for an alias, including all
-	// inherited options from global config and wildcard hosts.
-	output, err := exec.Command("ssh", "-G", alias).Output()
+	// inherited options from global config and wildcard hosts. `--` keeps an
+	// alias starting with a dash from being parsed as a flag.
+	output, err := exec.Command("ssh", "-G", "--", alias).Output()
 	if err != nil {
-		// Try with identity file check
 		return sshConfigEntry{}, false
 	}
 
+	fileExists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	return parseSSHConfigOutput(alias, home, string(output), fileExists)
+}
+
+// parseSSHConfigOutput parses `ssh -G` output for an alias. ssh -G prints one
+// identityfile line per configured key, so all values are collected in order
+// and the first one that exists on disk wins — ssh itself tries them in order,
+// and a missing first key must not shadow a usable second one. When none
+// exist, the first configured value is kept as the best available hint.
+func parseSSHConfigOutput(alias, home, output string, fileExists func(string) bool) (sshConfigEntry, bool) {
 	entry := sshConfigEntry{Host: alias}
-	lines := strings.Split(string(output), "\n")
-	for _, line := range lines {
+	var identityFiles []string
+	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -65,12 +78,22 @@ func resolveSSHConfig(alias string) (sshConfigEntry, bool) {
 			if strings.HasPrefix(value, "~") {
 				value = filepath.Join(home, value[1:])
 			}
-			entry.IdentityFile = value
+			identityFiles = append(identityFiles, value)
 		case "proxyjump":
 			if value != "none" {
 				entry.ProxyJump = value
 			}
 		}
+	}
+
+	for _, candidate := range identityFiles {
+		if fileExists(candidate) {
+			entry.IdentityFile = candidate
+			break
+		}
+	}
+	if entry.IdentityFile == "" && len(identityFiles) > 0 {
+		entry.IdentityFile = identityFiles[0]
 	}
 
 	// If hostname is different, use it; otherwise alias is the hostname.

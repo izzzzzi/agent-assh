@@ -25,16 +25,21 @@ func newTransferReadCommand() *cobra.Command {
 	var path string
 	var maxBytes int64
 	var noRedact bool
+	var sid string
 	cmd := &cobra.Command{
 		Use:           "read",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := applySessionTarget(cmd, &ssh, sid); err != nil {
+				return err
+			}
 			return runTransferRead(cmd, ssh, path, maxBytes, noRedact)
 		},
 	}
 	bindSSHOptions(cmd, &ssh, standardSSHOptionFlags())
+	cmd.Flags().StringVarP(&sid, "sid", "s", "", "use connection settings from a registered session")
 	cmd.Flags().StringVar(&path, "path", "", "remote file path")
 	cmd.Flags().Int64Var(&maxBytes, "max-bytes", transferReadDefaultMax, "refuse files larger than this many bytes")
 	cmd.Flags().BoolVar(&noRedact, "no-redact", false, "disable best-effort secret redaction in stored output")

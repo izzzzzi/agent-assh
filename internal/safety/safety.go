@@ -68,11 +68,15 @@ func checkSegment(tokens []token, policy *Policy, depth int) Result {
 			return Result{}
 		}
 		return checkSegment(tokens, policy, depth)
-	case name == "bash" || name == "sh":
+	case name == "bash" || name == "sh" || name == "dash" || name == "zsh" || name == "ash" || name == "ksh":
 		if depth < maxShellDepth {
 			if script, ok := shellCommandScript(args); ok {
 				return checkCommand(script, policy, depth+1)
 			}
+		}
+	case name == "eval":
+		if depth < maxShellDepth && len(args) > 0 {
+			return checkEvalScript(args, policy, depth)
 		}
 	case name == "rm":
 		if hasRecursiveFlag(args) {
@@ -106,6 +110,25 @@ func checkSegment(tokens []token, policy *Policy, depth int) Result {
 		return danger("dangerous_redirect")
 	}
 	return Result{}
+}
+
+// checkEvalScript classifies the command line built by eval. A leading -- is
+// getopt noise and does not become part of the script.
+func checkEvalScript(args []token, policy *Policy, depth int) Result {
+	if depth >= maxShellDepth || len(args) == 0 {
+		return Result{}
+	}
+	parts := make([]string, 0, len(args))
+	for i, arg := range args {
+		if i == 0 && arg.Value == "--" && !arg.Quoted {
+			continue
+		}
+		parts = append(parts, arg.Value)
+	}
+	if len(parts) == 0 {
+		return Result{}
+	}
+	return checkCommand(strings.Join(parts, " "), policy, depth+1)
 }
 
 func danger(rule string) Result {
@@ -329,4 +352,28 @@ func envSplitString(tokens []token) (string, bool) {
 		tokens = tokens[1:]
 	}
 	return "", false
+}
+
+// CheckSyncDeleteTarget classifies the destination of `transfer sync --delete`.
+// A recursive delete mirrored into a system directory can brick the host, so
+// critical paths are refused outright. User data and application directories
+// (/opt, /srv, /home, /tmp) stay allowed: mirror-deploying into them is the
+// normal use case for --delete.
+func CheckSyncDeleteTarget(dest string) Result {
+	if criticalPath(dest) {
+		return danger("sync_delete_critical_path")
+	}
+	return Result{}
+}
+
+// CheckRmRecursiveTarget classifies the target of a recursive delete for a
+// caller that has no confirmation flow. rm_recursive fires on every recursive
+// rm because an interactive operator can confirm; here recursion into a system
+// or user data tree is refused outright, while recursion into scratch locations
+// such as /tmp is the routine use case the operation exists for.
+func CheckRmRecursiveTarget(path string) Result {
+	if criticalPath(path) || userDataPath(path) {
+		return danger("rm_recursive")
+	}
+	return Result{}
 }

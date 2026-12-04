@@ -2,6 +2,8 @@ package cli
 
 import (
 	"github.com/izzzzzi/agent-assh/internal/bootstrap"
+	"github.com/izzzzzi/agent-assh/internal/remote"
+	"github.com/izzzzzi/agent-assh/internal/session"
 	"github.com/izzzzzi/agent-assh/internal/transport"
 	"github.com/spf13/cobra"
 )
@@ -135,6 +137,66 @@ func (o sshOptions) applyToBootstrapRequest(req *bootstrap.Request) {
 	req.Jump = o.Jump
 	req.HostKeyPolicy = o.HostKeyPolicy
 	req.ForcePTY = o.ForcePTY
+}
+
+// sshOptionsFromEntry maps a registered session back onto SSH connection
+// options, so one-off commands can reuse its connection parameters through
+// --sid instead of restating -H/-u/-i. TimeoutSecond gets the same default as
+// an explicit command; Batch stays off because the session's key-based auth is
+// already in place and --batch remains available for callers that want it.
+func sshOptionsFromEntry(entry session.RegistryEntry) sshOptions {
+	return sshOptions{
+		Host:          entry.Host,
+		User:          entry.User,
+		Port:          entry.Port,
+		Identity:      entry.Identity,
+		Jump:          entry.Jump,
+		TimeoutSecond: 300,
+		HostKeyPolicy: entry.HostKeyPolicy,
+		ForcePTY:      entry.ForcePTY,
+	}
+}
+
+// applySessionTarget retargets ssh options at the registered session sid. An
+// empty sid leaves the options untouched. Because defaultSSHOptions pre-fills
+// user and port, "fill only empty fields" would never let the entry's user or
+// port through, so every connection field is overwritten from the entry unless
+// the user passed the matching flag explicitly — `--sid X -H other-host` must
+// keep meaning what it says.
+func applySessionTarget(cmd *cobra.Command, ssh *sshOptions, sid string) error {
+	if sid == "" {
+		return nil
+	}
+	if !remote.SafeSID(sid) {
+		return writeInvalidArgs(cmd, "--sid must be a valid session id", "")
+	}
+	entry, err := session.LoadRegistry(stateBaseDir(), sid)
+	if err != nil {
+		return writeError(cmd, "session_not_found", err.Error(), "")
+	}
+	fromEntry := sshOptionsFromEntry(entry)
+	if !cmd.Flags().Changed("host") {
+		ssh.Host = fromEntry.Host
+	}
+	if !cmd.Flags().Changed("user") {
+		ssh.User = fromEntry.User
+	}
+	if !cmd.Flags().Changed("port") {
+		ssh.Port = fromEntry.Port
+	}
+	if !cmd.Flags().Changed("identity") {
+		ssh.Identity = fromEntry.Identity
+	}
+	if !cmd.Flags().Changed("jump") {
+		ssh.Jump = fromEntry.Jump
+	}
+	if !cmd.Flags().Changed("host-key-policy") {
+		ssh.HostKeyPolicy = fromEntry.HostKeyPolicy
+	}
+	if !cmd.Flags().Changed("force-pty") {
+		ssh.ForcePTY = fromEntry.ForcePTY
+	}
+	return nil
 }
 
 type validationError string

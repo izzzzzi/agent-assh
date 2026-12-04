@@ -15,12 +15,16 @@ import (
 func newTransferListCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 	var path string
+	var sid string
 	cmd := &cobra.Command{
 		Use:           "list",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := applySessionTarget(cmd, &ssh, sid); err != nil {
+				return err
+			}
 			if err := ssh.validate(true); err != nil {
 				return writeInvalidArgs(cmd, err.Error(), "")
 			}
@@ -55,6 +59,7 @@ func newTransferListCommand() *cobra.Command {
 		},
 	}
 	bindSSHOptions(cmd, &ssh, standardSSHOptionFlags())
+	cmd.Flags().StringVarP(&sid, "sid", "s", "", "use connection settings from a registered session")
 	cmd.Flags().StringVar(&path, "path", ".", "remote directory path")
 	return cmd
 }
@@ -62,12 +67,16 @@ func newTransferListCommand() *cobra.Command {
 func newTransferStatCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 	var path string
+	var sid string
 	cmd := &cobra.Command{
 		Use:           "stat",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := applySessionTarget(cmd, &ssh, sid); err != nil {
+				return err
+			}
 			if err := ssh.validate(true); err != nil {
 				return writeInvalidArgs(cmd, err.Error(), "")
 			}
@@ -104,6 +113,7 @@ func newTransferStatCommand() *cobra.Command {
 		},
 	}
 	bindSSHOptions(cmd, &ssh, standardSSHOptionFlags())
+	cmd.Flags().StringVarP(&sid, "sid", "s", "", "use connection settings from a registered session")
 	cmd.Flags().StringVar(&path, "path", "", "remote file/directory path")
 	return cmd
 }
@@ -111,12 +121,16 @@ func newTransferStatCommand() *cobra.Command {
 func newTransferMkdirCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 	var path string
+	var sid string
 	cmd := &cobra.Command{
 		Use:           "mkdir",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := applySessionTarget(cmd, &ssh, sid); err != nil {
+				return err
+			}
 			if err := ssh.validate(true); err != nil {
 				return writeInvalidArgs(cmd, err.Error(), "")
 			}
@@ -127,7 +141,7 @@ func newTransferMkdirCommand() *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(ssh.TimeoutSecond)*time.Second)
 			defer cancel()
 
-			remoteCommand := "mkdir -p " + shellRemotePath(path)
+			remoteCommand := "mkdir -p -- " + shellRemotePath(path)
 			result := runSSH(ctx, ssh.command(), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
@@ -147,6 +161,7 @@ func newTransferMkdirCommand() *cobra.Command {
 		},
 	}
 	bindSSHOptions(cmd, &ssh, standardSSHOptionFlags())
+	cmd.Flags().StringVarP(&sid, "sid", "s", "", "use connection settings from a registered session")
 	cmd.Flags().StringVar(&path, "path", "", "remote directory path")
 	return cmd
 }
@@ -155,12 +170,16 @@ func newTransferRmCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 	var path string
 	var recursive bool
+	var sid string
 	cmd := &cobra.Command{
 		Use:           "rm",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := applySessionTarget(cmd, &ssh, sid); err != nil {
+				return err
+			}
 			if err := ssh.validate(true); err != nil {
 				return writeInvalidArgs(cmd, err.Error(), "")
 			}
@@ -168,22 +187,34 @@ func newTransferRmCommand() *cobra.Command {
 				return writeInvalidArgs(cmd, "--path is required", "")
 			}
 
-			// transfer rm has no --confirm-danger, so a system path is refused
-			// outright rather than removed without the classifier seeing it.
-			if r := safety.CheckCommand("rm " + remote.SingleQuote(path)); r.Dangerous {
+			// transfer rm has no --confirm-danger, so a destructive target is
+			// refused outright rather than removed without the classifier seeing
+			// it. The classification sees the flags too: without them a recursive
+			// delete of a user data directory would slip past rm_recursive.
+			flags := ""
+			if recursive {
+				flags = "-rf "
+			}
+			check, handled, errReturn := classifyCommand(cmd, "rm "+flags+remote.SingleQuote(path))
+			if handled {
+				return errReturn
+			}
+			// rm_recursive fires on every recursive delete, yet routine tree
+			// removal in scratch locations is exactly what --recursive exists
+			// for. Only recursion into system or user data trees stays refused;
+			// any other danger verdict (critical paths, user data globs, policy
+			// denies) is refused as before.
+			if check.Dangerous &&
+				(check.Rule != "rm_recursive" || safety.CheckRmRecursiveTarget(path).Dangerous) {
 				return writeError(cmd, "dangerous_command_requires_confirmation",
-					"transfer rm refuses system paths ("+r.Rule+")",
+					"transfer rm refuses destructive target ("+check.Rule+")",
 					"if intentional, use `assh session exec -s SID --confirm-danger -- \"rm ...\"`")
 			}
 
 			ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(ssh.TimeoutSecond)*time.Second)
 			defer cancel()
 
-			flags := ""
-			if recursive {
-				flags = "-rf "
-			}
-			remoteCommand := "rm " + flags + shellRemotePath(path)
+			remoteCommand := "rm " + flags + "-- " + shellRemotePath(path)
 			result := runSSH(ctx, ssh.command(), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
@@ -203,6 +234,7 @@ func newTransferRmCommand() *cobra.Command {
 		},
 	}
 	bindSSHOptions(cmd, &ssh, standardSSHOptionFlags())
+	cmd.Flags().StringVarP(&sid, "sid", "s", "", "use connection settings from a registered session")
 	cmd.Flags().StringVar(&path, "path", "", "remote file/directory path")
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "remove recursively")
 	return cmd
@@ -212,12 +244,16 @@ func newTransferMvCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 	var source string
 	var dest string
+	var sid string
 	cmd := &cobra.Command{
 		Use:           "mv",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := applySessionTarget(cmd, &ssh, sid); err != nil {
+				return err
+			}
 			if err := ssh.validate(true); err != nil {
 				return writeInvalidArgs(cmd, err.Error(), "")
 			}
@@ -228,7 +264,7 @@ func newTransferMvCommand() *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(ssh.TimeoutSecond)*time.Second)
 			defer cancel()
 
-			remoteCommand := "mv " + shellRemotePath(source) + " " + shellRemotePath(dest)
+			remoteCommand := "mv -- " + shellRemotePath(source) + " " + shellRemotePath(dest)
 			result := runSSH(ctx, ssh.command(), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
@@ -249,6 +285,7 @@ func newTransferMvCommand() *cobra.Command {
 		},
 	}
 	bindSSHOptions(cmd, &ssh, standardSSHOptionFlags())
+	cmd.Flags().StringVarP(&sid, "sid", "s", "", "use connection settings from a registered session")
 	cmd.Flags().StringVar(&source, "source", "", "source path")
 	cmd.Flags().StringVar(&dest, "dest", "", "destination path")
 	return cmd

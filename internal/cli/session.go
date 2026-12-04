@@ -94,7 +94,7 @@ func runSessionOpen(cmd *cobra.Command, ssh sshOptions, label string, installTmu
 		return writeInvalidArgs(cmd, err.Error(), "")
 	}
 	if installTmux {
-		remoteCommand = "command -v tmux >/dev/null 2>&1 || " + installTmuxCommand() + "; " + remoteCommand
+		remoteCommand = "command -v tmux >/dev/null 2>&1 || " + session.InstallTmuxRemoteCommand() + "; " + remoteCommand
 	}
 
 	ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(ssh.TimeoutSecond)*time.Second)
@@ -133,6 +133,7 @@ func saveSessionOpenRegistry(sid, label string, ssh sshOptions, metadata session
 		Identity:      ssh.Identity,
 		Jump:          ssh.Jump,
 		HostKeyPolicy: ssh.HostKeyPolicy,
+		ForcePTY:      ssh.ForcePTY,
 		TmuxName:      metadata.TmuxName,
 		CreatedAt:     metadata.CreatedAt,
 		TTLSeconds:    metadata.TTLSeconds,
@@ -167,8 +168,7 @@ func newSessionCloseCommand() *cobra.Command {
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), 300*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity,
-				firstNonEmpty(ssh.Jump, entry.Jump), 300, entry.HostKeyPolicy, entry.ForcePTY), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 300), remoteCommand)
 			if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}
@@ -230,8 +230,7 @@ func newSessionGCCommand() *cobra.Command {
 					continue
 				}
 				ctx, cancel := context.WithTimeout(cmd.Context(), 300*time.Second)
-				result := runSSH(ctx, sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity,
-					entry.Jump, 300, entry.HostKeyPolicy, false), remoteCommand)
+				result := runSSH(ctx, sessionSSHFromEntry(entry, "", 300), remoteCommand)
 				code := lifecycleResultErrorCode(ctx.Err(), result)
 				cancel()
 				if code != "" {
@@ -275,6 +274,15 @@ func sessionSSH(host, user string, port int, identity string, jump string, timeo
 	}
 }
 
+// sessionSSHFromEntry builds the SSH command for a registered session. The
+// explicit --jump flag wins over the jump host stored at connect time; all
+// other connection parameters (port, identity, host key policy, ForcePTY)
+// always come from the registry entry.
+func sessionSSHFromEntry(entry session.RegistryEntry, jumpOverride string, timeout int) transport.SSHCommand {
+	return sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity,
+		firstNonEmpty(jumpOverride, entry.Jump), timeout, entry.HostKeyPolicy, entry.ForcePTY)
+}
+
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
 		if value != "" {
@@ -282,23 +290,6 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func installTmuxCommand() string {
-	return "if command -v apt >/dev/null 2>&1; then " +
-		"sudo -n apt update >/dev/null 2>&1 && sudo -n apt install -y tmux || " +
-		"{ echo tmux_install_failed >&2; exit 1; }; " +
-		"elif command -v dnf >/dev/null 2>&1; then " +
-		"sudo -n dnf install -y tmux || { echo tmux_install_failed >&2; exit 1; }; " +
-		"elif command -v yum >/dev/null 2>&1; then " +
-		"sudo -n yum install -y tmux || { echo tmux_install_failed >&2; exit 1; }; " +
-		"elif command -v apk >/dev/null 2>&1; then " +
-		"sudo -n apk add tmux || { echo tmux_install_failed >&2; exit 1; }; " +
-		"elif command -v pacman >/dev/null 2>&1; then " +
-		"sudo -n pacman -Sy --noconfirm tmux || { echo tmux_install_failed >&2; exit 1; }; " +
-		"elif command -v brew >/dev/null 2>&1; then " +
-		"brew install tmux || { echo tmux_install_failed >&2; exit 1; }; " +
-		"else echo tmux_missing >&2; exit 127; fi"
 }
 
 func markerInt(text string, marker string, fallback int) int {

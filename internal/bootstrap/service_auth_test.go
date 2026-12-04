@@ -282,7 +282,7 @@ func TestRunInstallsTmuxWhenProbeReportsMissing(t *testing.T) {
 				return SSHResult{ExitCode: 0}
 			case command == probeCommand:
 				return SSHResult{ExitCode: 0, Stdout: []byte("os=linux\ntmux=missing\npkg=apt\ninstall=noninteractive\n")}
-			case command == installTmuxRemoteCommand:
+			case command == session.InstallTmuxRemoteCommand():
 				return SSHResult{ExitCode: 0}
 			case strings.Contains(command, "tmux new-session") && strings.Contains(command, "assh_abc12345"):
 				return SSHResult{ExitCode: 0}
@@ -342,7 +342,7 @@ func commandKinds(commands []string) []string {
 			kinds = append(kinds, "key-check")
 		case command == probeCommand:
 			kinds = append(kinds, "probe")
-		case command == installTmuxRemoteCommand:
+		case command == session.InstallTmuxRemoteCommand():
 			kinds = append(kinds, "install-tmux")
 		case strings.Contains(command, "tmux new-session"):
 			kinds = append(kinds, "open-session")

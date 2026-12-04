@@ -23,7 +23,7 @@ func TestRunOpensSessionWhenTmuxAlreadyInstalled(t *testing.T) {
 				return SSHResult{ExitCode: 0}
 			case command == probeCommand:
 				return SSHResult{ExitCode: 0, Stdout: []byte("os=linux\ntmux=installed\npkg=apt\ninstall=noninteractive\n")}
-			case command == installTmuxRemoteCommand:
+			case command == session.InstallTmuxRemoteCommand():
 				installed = true
 				return SSHResult{ExitCode: 0}
 			case strings.Contains(command, "tmux new-session") && strings.Contains(command, "assh_abc12345"):
@@ -262,7 +262,7 @@ func TestRunReturnsTmuxMissingWhenInstallDisabled(t *testing.T) {
 				return SSHResult{ExitCode: 0}
 			case command == probeCommand:
 				return SSHResult{ExitCode: 0, Stdout: []byte("os=linux\ntmux=missing\npkg=apt\ninstall=noninteractive\n")}
-			case command == installTmuxRemoteCommand:
+			case command == session.InstallTmuxRemoteCommand():
 				installed = true
 				return SSHResult{ExitCode: 0}
 			case strings.Contains(command, "tmux new-session"):

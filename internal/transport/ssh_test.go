@@ -191,8 +191,8 @@ func TestStrictHostKeyCheckingMapsPolicies(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		if got := strictHostKeyChecking(tt.policy); got != tt.want {
-			t.Fatalf("strictHostKeyChecking(%q) = %q, want %q", tt.policy, got, tt.want)
+		if got := StrictHostKeyChecking(tt.policy); got != tt.want {
+			t.Fatalf("StrictHostKeyChecking(%q) = %q, want %q", tt.policy, got, tt.want)
 		}
 	}
 }

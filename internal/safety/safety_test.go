@@ -165,3 +165,51 @@ func TestCheckCommandInspectsDoubleQuotedSubstitution(t *testing.T) {
 		}
 	}
 }
+
+func TestShellWrappersUnwrapDashZshEval(t *testing.T) {
+	for _, command := range []string{
+		`zsh -c "rm -rf /"`,
+		`dash -c "rm -rf /"`,
+		`ash -c "rm -rf /"`,
+		`ksh -c "rm -rf /"`,
+		`eval "rm -rf /"`,
+		`eval -- "rm -rf /"`,
+		`eval rm -rf /`,
+	} {
+		if got := CheckCommand(command); !got.Dangerous {
+			t.Fatalf("CheckCommand(%q) not dangerous", command)
+		}
+	}
+}
+
+func TestCommandSubstitutionCloseParenInsideQuotesDoesNotEndEarly(t *testing.T) {
+	// The ) inside the double quotes is literal to the shell; without quote
+	// tracking the substitution scanner closes at it and hides the rm payload.
+	got := CheckCommand(`echo $(echo ")"; rm -rf /)`)
+	if !got.Dangerous {
+		t.Fatalf("CheckCommand did not see rm -rf / inside substitution: %#v", got)
+	}
+	if got.Rule != "rm_recursive" {
+		t.Fatalf("unexpected rule: %#v", got)
+	}
+}
+
+func TestCommandSubstitutionEscapedParenDoesNotEndEarly(t *testing.T) {
+	got := CheckCommand(`echo $(echo \); rm -rf /)`)
+	if !got.Dangerous {
+		t.Fatalf("CheckCommand did not see rm -rf / after escaped paren: %#v", got)
+	}
+}
+
+func TestCheckSyncDeleteTarget(t *testing.T) {
+	for _, dest := range []string{"/", "/etc", "/var", "/usr", "/bin", "/sbin", "/lib", "/boot", "/sys", "/proc", "/dev"} {
+		if got := CheckSyncDeleteTarget(dest); !got.Dangerous || got.Rule != "sync_delete_critical_path" {
+			t.Fatalf("CheckSyncDeleteTarget(%q)=%#v want dangerous", dest, got)
+		}
+	}
+	for _, dest := range []string{"/opt/app", "/srv/app", "/home/alice/deploy", "/tmp/x"} {
+		if got := CheckSyncDeleteTarget(dest); got.Dangerous {
+			t.Fatalf("CheckSyncDeleteTarget(%q)=%#v want allowed", dest, got)
+		}
+	}
+}

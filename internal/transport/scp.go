@@ -45,7 +45,7 @@ func (c SCPCommand) Args(source string, destination string, direction SCPDirecti
 	if c.Batch {
 		args = append(args, "-o", "BatchMode=yes")
 	}
-	if value := strictHostKeyChecking(c.HostKeyPolicy); value != "" {
+	if value := StrictHostKeyChecking(c.HostKeyPolicy); value != "" {
 		args = append(args, "-o", "StrictHostKeyChecking="+value)
 	}
 	if c.ControlPath != "" {

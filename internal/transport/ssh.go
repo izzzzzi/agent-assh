@@ -70,7 +70,7 @@ func (c SSHCommand) buildArgs(remoteCommand string, includeCommand bool) []strin
 	if c.Batch {
 		args = append(args, "-o", "BatchMode=yes")
 	}
-	if value := strictHostKeyChecking(c.HostKeyPolicy); value != "" {
+	if value := StrictHostKeyChecking(c.HostKeyPolicy); value != "" {
 		args = append(args, "-o", "StrictHostKeyChecking="+value)
 	}
 	if cp := c.controlPath(); cp != "" {
@@ -182,7 +182,10 @@ func (c SSHCommand) target() string {
 	return c.User + "@" + c.Host
 }
 
-func strictHostKeyChecking(policy string) string {
+// StrictHostKeyChecking maps a host key policy name to the ssh
+// StrictHostKeyChecking option value. An empty result means the policy does
+// not pin the option and ssh's own default applies.
+func StrictHostKeyChecking(policy string) string {
 	switch policy {
 	case "accept-new":
 		return "accept-new"

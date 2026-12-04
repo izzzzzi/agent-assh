@@ -56,17 +56,13 @@ func newSessionExecAsyncCommand() *cobra.Command {
 			}
 			jobName := "assh_job_" + jobID
 
-			entry, err = session.NextSeq(stateBaseDir(), sid)
-			if err != nil {
-				return writeError(cmd, "internal_error", err.Error(), "")
-			}
-			remoteCommand := execAsyncRemoteCommand(sid, entry.TmuxName, jobName, userCommand)
-			localTimeout := time.Duration(timeout+10) * time.Second
-			ctx, cancel := context.WithTimeout(cmd.Context(), localTimeout)
+			// The launch is a detached tmux new-window, so 30s is ample; the job
+			// timeout itself is enforced remotely inside the tmux window.
+			remoteCommand := execAsyncRemoteCommand(sid, entry.TmuxName, jobName, userCommand, timeout)
+			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
 
-			result := runSSH(ctx, sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity,
-				firstNonEmpty(ssh.Jump, entry.Jump), timeout+10, entry.HostKeyPolicy, entry.ForcePTY), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
 			if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
 				if code == "timeout" {
 					return writeError(cmd, "timeout", sshResultErrorMessage(ctx.Err(), result),
@@ -76,12 +72,13 @@ func newSessionExecAsyncCommand() *cobra.Command {
 				return registeredSessionLifecycleError(cmd, entry, code, sshResultErrorMessage(ctx.Err(), result))
 			}
 
+			// No seq is consumed: job files live outside the numbered seq space.
+			writeAudit("session_exec_async", sid, entry.Host, entry.User, userCommand, 0, 0, 0)
 			return writeJSON(cmd, map[string]any{
 				"ok":         true,
 				"sid":        sid,
 				"job_id":     jobID,
 				"job_name":   jobName,
-				"seq":        entry.Seq,
 				"session":    entry.Label,
 				"status_cmd": "assh session job-status -s " + sid + " --job-id " + jobID,
 				"cancel_cmd": "assh session job-cancel -s " + sid + " --job-id " + jobID,
@@ -135,8 +132,7 @@ func newSessionJobStatusCommand() *cobra.Command {
 			remoteCommand := jobStatusRemoteCommand(sid, jobName, lines)
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity, ssh.Jump,
-				30, entry.HostKeyPolicy, entry.ForcePTY), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}
@@ -207,8 +203,7 @@ func newSessionJobCancelCommand() *cobra.Command {
 			remoteCommand := jobCancelRemoteCommand(sid, entry.TmuxName, "assh_job_"+jobID)
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity, ssh.Jump,
-				30, entry.HostKeyPolicy, entry.ForcePTY), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}
@@ -241,17 +236,31 @@ func jobDir(sid, jobName string) string {
 
 const jobStateMarker = "__ASSH_JOB_STATE__="
 
-func execAsyncRemoteCommand(sid, tmuxName, jobName, command string) string {
+// execAsyncRemoteCommand builds the remote launch command for a job. The user
+// command goes into cmd.sh; a small run.sh wrapper picks bash when available.
+// The tmux window runner caps execution with `timeout` when the remote host
+// has it (GNU coreutils); without it the job runs uncapped, matching the
+// pre-timeout behavior. A non-positive timeout disables the cap entirely —
+// `timeout 0` would already mean that to GNU timeout, but staying explicit
+// keeps the generated command readable.
+func execAsyncRemoteCommand(sid, tmuxName, jobName, command string, timeout int) string {
 	dir := jobDir(sid, jobName)
 	outFile := dir + "/output.log"
 	rcFile := dir + "/rc"
 	scriptFile := dir + "/cmd.sh"
+	runFile := dir + "/run.sh"
+	runner := "if command -v bash >/dev/null 2>&1; then bash " + scriptFile + "; else sh " + scriptFile + "; fi"
+	launcher := "if command -v timeout >/dev/null 2>&1; then timeout " + strconv.Itoa(timeout) +
+		" sh " + runFile + "; else sh " + runFile + "; fi"
+	if timeout <= 0 {
+		launcher = "sh " + runFile
+	}
 	return strings.Join([]string{
 		"mkdir -p " + dir + "/",
 		"printf '%s\\n' " + remote.SingleQuote(command) + " > " + scriptFile,
+		"printf '%s\\n' " + remote.SingleQuote(runner) + " > " + runFile,
 		"tmux new-window -d -t " + remote.SingleQuote(tmuxName) + " -n " + remote.SingleQuote(jobName) +
-			" sh -c 'if command -v bash >/dev/null 2>&1; then bash " + scriptFile + "; else sh " + scriptFile +
-			"; fi > " + outFile + " 2>&1; echo $? > " + rcFile + "'",
+			" sh -c '" + launcher + " > " + outFile + " 2>&1; echo $? > " + rcFile + "'",
 	}, " && ")
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/izzzzzi/agent-assh/internal/remote"
@@ -39,10 +40,15 @@ func newSessionProcessListCommand() *cobra.Command {
 			remoteCommand := remoteProcessListCommand(filter, top)
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity, ssh.Jump,
-				30, entry.HostKeyPolicy, entry.ForcePTY), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
+			}
+
+			if strings.Contains(string(result.Stdout), processUnsupportedMarker) {
+				return writeError(cmd, "unsupported_remote",
+					"remote ps does not support GNU --sort options",
+					"use `assh session exec -s "+sid+" -- \"ps aux\"` on this host")
 			}
 
 			processes := parseProcessList(result.Stdout)
@@ -109,8 +115,7 @@ func newSessionProcessKillCommand() *cobra.Command {
 				" || echo '{\"ok\":false,\"pid\":'" + strconv.Itoa(pid) + ",\"error\":\"kill failed\"}'"
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity, ssh.Jump,
-				30, entry.HostKeyPolicy, entry.ForcePTY), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}
@@ -137,8 +142,16 @@ func validProcessSignal(signal string) bool {
 	return processSignalPattern.MatchString(signal)
 }
 
+// processUnsupportedMarker marks a remote ps that lacks the GNU options the
+// listing pipeline needs (macOS/BSD ps, BusyBox). Without it the awk stage
+// would emit `[]` for a host whose ps simply failed, reading as "no processes".
+const processUnsupportedMarker = "__ASSH_UNSUPPORTED__"
+
 func remoteProcessListCommand(filter string, top int) string {
-	cmd := `ps -eo pid,ppid,user,rss,vsz,%cpu,%mem,etime,args --sort=-%cpu 2>/dev/null` +
+	// Probe first: the pipeline below hides a failing ps behind awk's exit
+	// status, so an unsupported ps must be detected before it runs.
+	cmd := `ps -eo pid --sort=-%cpu >/dev/null 2>&1 || { echo ` + processUnsupportedMarker + `; exit 0; }; ` +
+		`ps -eo pid,ppid,user,rss,vsz,%cpu,%mem,etime,args --sort=-%cpu 2>/dev/null` +
 		` | head -n $((` + strconv.Itoa(top) + ` + 1))`
 	cmd += ` | awk -v filter=` + remote.SingleQuote(filter) + ` '
 function json_escape(value) {

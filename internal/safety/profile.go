@@ -23,17 +23,16 @@ type Profiles struct {
 	Profile map[string]Profile `json:"profile"`
 }
 
-// DefaultProfilePath returns ~/.config/assh/profiles.json (respects XDG_CONFIG_HOME).
+// DefaultProfilePath returns ~/.config/assh/profiles.json (respecting XDG_CONFIG_HOME).
 func DefaultProfilePath() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		dir = os.Getenv("HOME")
-		if dir == "" {
-			dir = "/tmp"
-		}
-		dir = filepath.Join(dir, ".config")
+	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
+		return filepath.Join(dir, "assh", "profiles.json")
 	}
-	return filepath.Join(dir, "assh", "profiles.json")
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "assh", "profiles.json")
 }
 
 // ensureDefaultProfiles writes bundled defaults if the file doesn't exist.
@@ -50,10 +49,29 @@ func ensureDefaultProfiles(path string) error {
 
 // LoadProfiles reads and parses a profiles JSON file. On first run, seeds
 // bundled defaults. Returns (nil, nil) if the file does not exist and
-// defaults were seeded.
+// defaults were seeded. Like the safety policy, a present file that is not a
+// regular file, is group/other-accessible, or is owned by someone else is
+// rejected: profiles restrict what a session may run, so a tampered file must
+// fail closed rather than silently widen the allow-list.
 func LoadProfiles(path string) (*Profiles, error) {
 	if err := ensureDefaultProfiles(path); err != nil {
 		return nil, fmt.Errorf("seeding default profiles: %w", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("profiles: %s is not a regular file", path)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fmt.Errorf("profiles: %s has insecure permissions %#o (group/other access)", path, perm)
+	}
+	if err := checkOwnership(path, info); err != nil {
+		return nil, err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -110,19 +128,30 @@ func matchPattern(pattern string, args []string) bool {
 }
 
 // wildcardMatch checks if s matches pattern, where * matches any chars.
+// Any number of wildcards is supported; each * backtracks one position at a
+// time so `ab*bc` does not match `abc` (the prefix and suffix would have to
+// overlap) while `a*b*c` matches `axbyc`.
 func wildcardMatch(pattern, s string) bool {
-	if pattern == "*" {
-		return true
-	}
-	if !strings.Contains(pattern, "*") {
-		return pattern == s
-	}
-	// simple glob: split on *, match prefix/suffix/
-	parts := strings.SplitN(pattern, "*", 2)
-	if parts[0] != "" && !strings.HasPrefix(s, parts[0]) {
-		return false
-	}
-	if parts[1] != "" && !strings.HasSuffix(s, parts[1]) {
+	pi, si := 0, 0
+	starP, starS := -1, 0
+	for pi < len(pattern) || si < len(s) {
+		if pi < len(pattern) && si < len(s) && pattern[pi] == s[si] {
+			pi++
+			si++
+			continue
+		}
+		if pi < len(pattern) && pattern[pi] == '*' {
+			starP = pi
+			starS = si
+			pi++
+			continue
+		}
+		if starP >= 0 && starS < len(s) {
+			starS++
+			pi = starP + 1
+			si = starS
+			continue
+		}
 		return false
 	}
 	return true

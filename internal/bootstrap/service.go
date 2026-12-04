@@ -17,22 +17,6 @@ const keyCheckCommand = "true"
 
 var probeCommand = capabilities.ProbeCommand()
 
-const installTmuxRemoteCommand = "if command -v apt >/dev/null 2>&1; then " +
-	"sudo -n apt update >/dev/null 2>&1 && sudo -n apt install -y tmux " +
-	"|| { echo tmux_install_failed >&2; exit 1; }; " +
-	"elif command -v dnf >/dev/null 2>&1; then sudo -n dnf install -y tmux " +
-	"|| { echo tmux_install_failed >&2; exit 1; }; " +
-	"elif command -v yum >/dev/null 2>&1; then sudo -n yum install -y tmux " +
-	"|| { echo tmux_install_failed >&2; exit 1; }; " +
-	"elif command -v apk >/dev/null 2>&1; then sudo -n apk add tmux " +
-	"|| { echo tmux_install_failed >&2; exit 1; }; " +
-	"elif command -v pacman >/dev/null 2>&1; then " +
-	"sudo -n pacman -Sy --noconfirm tmux " +
-	"|| { echo tmux_install_failed >&2; exit 1; }; " +
-	"elif command -v brew >/dev/null 2>&1; then brew install tmux " +
-	"|| { echo tmux_install_failed >&2; exit 1; }; " +
-	"else echo tmux_missing >&2; exit 127; fi"
-
 type Request struct {
 	Host            string
 	User            string
@@ -351,7 +335,7 @@ func (s Service) ensureTmux(ctx context.Context, req Request, target SSHTarget, 
 	if req.SkipTmuxInstall {
 		return false, Error{Code: "tmux_missing", Message: "tmux is not installed"}
 	}
-	installResult := s.RunSSH(ctx, target, installTmuxRemoteCommand)
+	installResult := s.RunSSH(ctx, target, session.InstallTmuxRemoteCommand())
 	if code := sshErrorCode(ctx.Err(), installResult); code != "" {
 		return false, Error{Code: installErrorCode(code), Message: sshErrorMessage(ctx.Err(), installResult)}
 	}
@@ -411,6 +395,7 @@ func (s Service) runGC(ctx context.Context, req Request, target SSHTarget) ([]st
 		gcTarget.Identity = entry.Identity
 		gcTarget.Jump = entry.Jump
 		gcTarget.HostKeyPolicy = entry.HostKeyPolicy
+		gcTarget.ForcePTY = entry.ForcePTY
 		result := s.RunSSH(ctx, gcTarget, command)
 		if code := sshErrorCode(ctx.Err(), result); code != "" {
 			gcErrors = append(gcErrors, GCError{SID: entry.SID, Error: sshErrorMessage(ctx.Err(), result)})

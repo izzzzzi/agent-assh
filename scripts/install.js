@@ -29,12 +29,32 @@ function writeFakeExecutable(info) {
   fs.chmodSync(binaryPath(info), 0o755);
 }
 
-function download(url, destination) {
+function download(url, destination, redirectsLeft = 5) {
   return new Promise((resolve, reject) => {
+    if (redirectsLeft < 0) {
+      reject(new Error(`Too many redirects: ${url}`));
+      return;
+    }
+
     const request = https.get(url, (response) => {
       if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
         response.resume();
-        download(response.headers.location, destination).then(resolve, reject);
+        if (!response.headers.location) {
+          reject(new Error(`Redirect without Location header: ${url}`));
+          return;
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(response.headers.location, url);
+        } catch (_) {
+          reject(new Error(`Invalid redirect Location header: ${response.headers.location}`));
+          return;
+        }
+        if (nextUrl.protocol !== 'https:') {
+          reject(new Error(`Refusing non-https redirect: ${nextUrl.href}`));
+          return;
+        }
+        download(nextUrl.href, destination, redirectsLeft - 1).then(resolve, reject);
         return;
       }
 
@@ -50,6 +70,9 @@ function download(url, destination) {
       file.on('error', reject);
     });
 
+    request.setTimeout(30_000, () => {
+      request.destroy(new Error(`Download timed out: ${url}`));
+    });
     request.on('error', reject);
   });
 }
@@ -107,10 +130,11 @@ function extractArchive(archivePath, destination, info) {
     execFileSync(ps, [
       '-NoProfile',
       '-Command',
-      'Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force',
-      archivePath,
-      destination,
-    ], { stdio: 'inherit' });
+      'Expand-Archive -LiteralPath $env:ASSH_ARCHIVE_PATH -DestinationPath $env:ASSH_DEST_PATH -Force',
+    ], {
+      stdio: 'inherit',
+      env: { ...process.env, ASSH_ARCHIVE_PATH: archivePath, ASSH_DEST_PATH: destination },
+    });
     return;
   }
 

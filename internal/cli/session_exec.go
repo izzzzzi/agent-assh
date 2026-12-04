@@ -82,11 +82,14 @@ func runSessionExec(cmd *cobra.Command, args []string, opts sessionExecOptions, 
 
 	ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(opts.timeout+5)*time.Second)
 	defer cancel()
+	// timedOut keeps the remote stdin file in the deferred cleanup: a timed-out
+	// command may still need it; `session close`/`gc` reclaims it later.
+	timedOut := false
 	stdinPath, cleanup, err := prepareSessionStdin(ctx, cmd, opts, entry, ssh)
 	if err != nil {
 		return err
 	}
-	defer cleanup()
+	defer func() { cleanup(timedOut) }()
 
 	// seq numbers attempts, not guaranteed outputs. It is bumped and persisted
 	// before the command runs so a retry can never reuse a number and overwrite
@@ -98,23 +101,22 @@ func runSessionExec(cmd *cobra.Command, args []string, opts sessionExecOptions, 
 		return writeError(cmd, "internal_error", err.Error(), "")
 	}
 	remoteCommand := buildSessionExecRemote(entry, userCommand, opts.timeout, stdinPath)
-	result := runSSH(ctx, sessionSSH(
-		entry.Host, entry.User, entry.Port, entry.Identity,
-		firstNonEmpty(ssh.Jump, entry.Jump),
-		opts.timeout+5, entry.HostKeyPolicy, entry.ForcePTY,
-	), remoteCommand)
+	result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, opts.timeout+5), remoteCommand)
 
 	if strings.Contains(string(result.Stdout), "__ASSH_TIMEOUT__") {
+		timedOut = true
 		return writeError(cmd, "timeout", "session command timed out", sessionTimeoutHint(entry, entry.Seq))
 	}
 	if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
 		if code == "timeout" {
+			timedOut = true
 			return writeError(cmd, "timeout", sshResultErrorMessage(ctx.Err(), result), sessionTimeoutHint(entry, entry.Seq))
 		}
 		return registeredSessionLifecycleError(cmd, entry, code, sshResultErrorMessage(ctx.Err(), result))
 	}
-	rc, stdoutLines, stderrLines, timedOut, known := parseSessionExec(result.Stdout)
-	if timedOut {
+	rc, stdoutLines, stderrLines, parseTimedOut, known := parseSessionExec(result.Stdout)
+	if parseTimedOut {
+		timedOut = true
 		return writeError(cmd, "timeout", "session command timed out", sessionTimeoutHint(entry, entry.Seq))
 	}
 	if !known {
@@ -142,17 +144,17 @@ func runSessionExec(cmd *cobra.Command, args []string, opts sessionExecOptions, 
 // the local file; the deferred remote cleanup removes the uploaded file after
 // both successful and failed command execution.
 func prepareSessionStdin(ctx context.Context, cmd *cobra.Command, opts sessionExecOptions,
-	entry session.RegistryEntry, ssh sshOptions) (string, func(), error) {
+	entry session.RegistryEntry, ssh sshOptions) (string, func(bool), error) {
 	if !opts.stdin {
-		return "", func() {}, nil
+		return "", func(bool) {}, nil
 	}
 	if !stdinIsPiped() {
-		return "", func() {}, writeInvalidArgs(cmd, "--stdin requires piped input", "")
+		return "", func(bool) {}, writeInvalidArgs(cmd, "--stdin requires piped input", "")
 	}
 
 	file, err := os.CreateTemp("", "assh-stdin-*")
 	if err != nil {
-		return "", func() {}, writeError(cmd, "stdin_read_failed", err.Error(), "")
+		return "", func(bool) {}, writeError(cmd, "stdin_read_failed", err.Error(), "")
 	}
 	localPath := file.Name()
 	_ = os.Chmod(localPath, 0o600)
@@ -164,13 +166,13 @@ func prepareSessionStdin(ctx context.Context, cmd *cobra.Command, opts sessionEx
 	if copyErr != nil || closeErr != nil {
 		removeLocal()
 		if copyErr != nil {
-			return "", func() {}, writeError(cmd, "stdin_read_failed", copyErr.Error(), "")
+			return "", func(bool) {}, writeError(cmd, "stdin_read_failed", copyErr.Error(), "")
 		}
-		return "", func() {}, writeError(cmd, "stdin_read_failed", closeErr.Error(), "")
+		return "", func(bool) {}, writeError(cmd, "stdin_read_failed", closeErr.Error(), "")
 	}
 	if written > maxSessionStdinBytes {
 		removeLocal()
-		return "", func() {}, writeError(cmd, "stdin_too_large",
+		return "", func(bool) {}, writeError(cmd, "stdin_too_large",
 			fmt.Sprintf("stdin exceeds %d bytes", maxSessionStdinBytes),
 			"use `assh transfer put` for larger files")
 	}
@@ -178,14 +180,13 @@ func prepareSessionStdin(ctx context.Context, cmd *cobra.Command, opts sessionEx
 	id, err := ids.New()
 	if err != nil {
 		removeLocal()
-		return "", func() {}, writeError(cmd, "internal_error", err.Error(), "")
+		return "", func(bool) {}, writeError(cmd, "internal_error", err.Error(), "")
 	}
 	remotePath := "~/.assh/sessions/" + entry.SID + "/stdin-" + id
 	removeRemote := func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = runSSH(cleanupCtx, sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity,
-			firstNonEmpty(ssh.Jump, entry.Jump), 30, entry.HostKeyPolicy, entry.ForcePTY),
+		_ = runSSH(cleanupCtx, sessionSSHFromEntry(entry, ssh.Jump, 30),
 			"rm -f "+shellRemotePath(remotePath))
 	}
 	upload := runSCP(ctx, scpCommandFromRegistryEntry(entry, firstNonEmpty(ssh.Jump, entry.Jump)),
@@ -193,18 +194,20 @@ func prepareSessionStdin(ctx context.Context, cmd *cobra.Command, opts sessionEx
 	if code := sshResultErrorCode(ctx.Err(), upload); code != "" {
 		removeLocal()
 		removeRemote()
-		return "", func() {}, writeError(cmd, code, sshResultErrorMessage(ctx.Err(), upload), "")
+		return "", func(bool) {}, writeError(cmd, code, sshResultErrorMessage(ctx.Err(), upload), "")
 	}
 	if upload.Err != nil || upload.ExitCode != 0 {
 		removeLocal()
 		removeRemote()
-		return "", func() {}, writeError(cmd, "stdin_upload_failed",
+		return "", func(bool) {}, writeError(cmd, "stdin_upload_failed",
 			sshResultErrorMessage(ctx.Err(), upload), "")
 	}
 
-	cleanup := func() {
+	cleanup := func(keepRemote bool) {
 		removeLocal()
-		removeRemote()
+		if !keepRemote {
+			removeRemote()
+		}
 	}
 	return remotePath, cleanup, nil
 }

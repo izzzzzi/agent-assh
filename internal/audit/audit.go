@@ -1,12 +1,20 @@
 package audit
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+// maxAuditFileBytes caps the active audit log. When Write sees the file at or
+// past this size it is rotated to <path>.1 before appending, so the log stays
+// bounded without losing the most recent history. It is a package variable so
+// tests can exercise rotation without writing 10 MiB.
+var maxAuditFileBytes int64 = 10 << 20
 
 type Event struct {
 	Timestamp   time.Time `json:"ts"`
@@ -34,6 +42,15 @@ type Event struct {
 func Write(path string, event Event) (err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
+	}
+
+	// Single-slot rotation: the previous generation is kept as <path>.1 and
+	// anything older is dropped. The rename races no other writer because all
+	// writers perform the same stat-then-rename-then-append sequence.
+	if info, statErr := os.Stat(path); statErr == nil && info.Size() >= maxAuditFileBytes {
+		if renameErr := os.Rename(path, path+".1"); renameErr != nil && !errors.Is(renameErr, os.ErrNotExist) {
+			return renameErr
+		}
 	}
 
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -68,18 +85,25 @@ type Filter struct {
 	Failed bool
 }
 
+// Read streams the audit log line by line. With filter.Last > 0 only the last
+// Last matching events are kept in memory — one overwritten slot per older
+// match — so reading a large log for a tail does not scale with file size.
 func Read(path string, filter Filter) ([]Event, error) {
-	body, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return []Event{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	lines := strings.Split(strings.TrimSpace(string(body)), "\n")
-	events := make([]Event, 0, len(lines))
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
+	defer func() { _ = file.Close() }()
+
+	events := make([]Event, 0)
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
 			continue
 		}
 		var event Event
@@ -95,10 +119,14 @@ func Read(path string, filter Filter) ([]Event, error) {
 		if filter.Failed && event.ExitCode == 0 {
 			continue
 		}
+		if filter.Last > 0 && len(events) == filter.Last {
+			copy(events, events[1:])
+			events = events[:filter.Last-1]
+		}
 		events = append(events, event)
 	}
-	if filter.Last > 0 && len(events) > filter.Last {
-		events = events[len(events)-filter.Last:]
+	if err := scanner.Err(); err != nil {
+		return nil, err
 	}
 	return events, nil
 }

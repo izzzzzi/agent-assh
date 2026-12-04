@@ -60,13 +60,14 @@ func newFleetExecRunCommand() *cobra.Command {
 					"fleet exec does not support --confirm-danger for safety reasons")
 			}
 
-			results := runFleetExec(hosts, ssh, command, timeout)
+			results := runFleetExec(cmd.Context(), hosts, ssh, command, timeout)
 			failed := 0
 			for _, result := range results {
 				if result["ok"] != true {
 					failed++
 				}
 			}
+			writeAudit("fleet_exec", "", strings.Join(hosts, ","), ssh.User, command, failed, 0, 0)
 
 			// Top-level ok reports that the fan-out ran; per-host outcomes are in
 			// results, and failed counts the hosts that did not succeed.
@@ -83,7 +84,7 @@ func newFleetExecRunCommand() *cobra.Command {
 	cmd.Flags().StringArrayVarP(&hosts, "hosts", "H", nil, "target hosts (repeatable)")
 	cmd.Flags().IntVarP(&timeout, "timeout", "t", 60, "timeout in seconds")
 	cmd.Flags().StringVarP(&user, "user", "u", "", "SSH user for all hosts")
-	bindSSHOptions(cmd, &ssh, sshOptionFlags{identity: true, jump: true, hostKeyPolicy: true})
+	bindSSHOptions(cmd, &ssh, sshOptionFlags{port: true, identity: true, jump: true, hostKeyPolicy: true})
 	return cmd
 }
 
@@ -92,7 +93,8 @@ func newFleetExecRunCommand() *cobra.Command {
 // N hosts times a large output would land in the caller's context at once.
 const fleetInlineLimit = 8 << 10
 
-func runFleetExec(hosts []string, baseOpts sshOptions, command string, timeout int) []map[string]any {
+func runFleetExec(parentContext context.Context, hosts []string, baseOpts sshOptions,
+	command string, timeout int) []map[string]any {
 	var wg sync.WaitGroup
 	// Indexed by input position: results come back in the order hosts were given.
 	results := make([]map[string]any, len(hosts))
@@ -100,7 +102,7 @@ func runFleetExec(hosts []string, baseOpts sshOptions, command string, timeout i
 	const maxConcurrent = 50
 	sem := make(chan struct{}, maxConcurrent)
 
-	parentCtx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout+5)*time.Second)
+	parentCtx, cancel := context.WithTimeout(parentContext, time.Duration(timeout+5)*time.Second)
 	defer cancel()
 
 	for i, host := range hosts {

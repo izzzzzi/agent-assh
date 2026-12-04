@@ -72,11 +72,7 @@ func runSessionRead(cmd *cobra.Command, opts sessionReadOptions, ssh sshOptions)
 
 	ctx, cancel := context.WithTimeout(cmd.Context(), 300*time.Second)
 	defer cancel()
-	result := runSSH(ctx, sessionSSH(
-		entry.Host, entry.User, entry.Port, entry.Identity,
-		firstNonEmpty(ssh.Jump, entry.Jump),
-		300, entry.HostKeyPolicy, entry.ForcePTY,
-	), remoteCommand)
+	result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 300), remoteCommand)
 	if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
 		return registeredSessionLifecycleError(cmd, entry, code, sshResultErrorMessage(ctx.Err(), result))
 	}

@@ -1,6 +1,7 @@
 package forward
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -81,4 +82,21 @@ func containsSubsequence(values []string, subsequence ...string) bool {
 		}
 	}
 	return false
+}
+
+func TestControlSocketPathFallsBackWhenTooLong(t *testing.T) {
+	longBase := filepath.Join("/tmp", "assh-state-"+
+		"012345678901234567890123456789012345678901234567890123456789")
+	longName := "a-very-long-session-name-0123456789"
+	got := ControlSocketPath(longBase, longName)
+	if len(got) > 96 {
+		t.Fatalf("ControlSocketPath() len = %d, want <= 96: %q", len(got), got)
+	}
+	if filepath.Dir(got) != filepath.Clean(os.TempDir()) {
+		t.Fatalf("long socket path should fall back to temp dir: %q", got)
+	}
+	// Stable for the same inputs: control operations must find the same socket.
+	if ControlSocketPath(longBase, longName) != got {
+		t.Fatalf("ControlSocketPath() not deterministic")
+	}
 }

@@ -1,6 +1,10 @@
 package safety
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestMatchProfileReadonly(t *testing.T) {
 	p := &Profiles{
@@ -127,6 +131,101 @@ func TestMatchProfileCompoundCommands(t *testing.T) {
 		r := p.Match("readonly", tc.cmd)
 		if r.Dangerous != tc.want {
 			t.Errorf("Match(readonly, %q): got blocked=%v, want %v (msg: %s)", tc.cmd, r.Dangerous, tc.want, r.Message)
+		}
+	}
+}
+
+func TestDefaultProfilePathRespectsXDGConfigHome(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "/tmp/xdg-test")
+	if got := DefaultProfilePath(); got != filepath.Join("/tmp/xdg-test", "assh", "profiles.json") {
+		t.Fatalf("DefaultProfilePath()=%q want XDG-based path", got)
+	}
+}
+
+func TestDefaultProfilePathWithoutXDG(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no home directory")
+	}
+	want := filepath.Join(home, ".config", "assh", "profiles.json")
+	if got := DefaultProfilePath(); got != want {
+		t.Fatalf("DefaultProfilePath()=%q want %q", got, want)
+	}
+}
+
+func writeProfilesFile(t *testing.T, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "profiles.json")
+	if err := os.WriteFile(path, []byte(`{"profile":{"ops":{"allow":["ls"]}}}`), mode); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	return path
+}
+
+func TestLoadProfilesAcceptsSecureFile(t *testing.T) {
+	profs, err := LoadProfiles(writeProfilesFile(t, 0o600))
+	if err != nil {
+		t.Fatalf("LoadProfiles() error = %v", err)
+	}
+	if profs == nil || len(profs.Profile) != 1 {
+		t.Fatalf("unexpected profiles: %#v", profs)
+	}
+}
+
+func TestLoadProfilesRejectsGroupReadableFile(t *testing.T) {
+	if _, err := LoadProfiles(writeProfilesFile(t, 0o644)); err == nil {
+		t.Fatalf("LoadProfiles() accepted 0644 file")
+	}
+}
+
+func TestLoadProfilesRejectsSymlink(t *testing.T) {
+	target := writeProfilesFile(t, 0o600)
+	link := filepath.Join(t.TempDir(), "profiles.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+	if _, err := LoadProfiles(link); err == nil {
+		t.Fatalf("LoadProfiles() accepted symlink")
+	}
+}
+
+func TestLoadProfilesRejectsDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "profiles.json")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatalf("Mkdir() error = %v", err)
+	}
+	if _, err := LoadProfiles(dir); err == nil {
+		t.Fatalf("LoadProfiles() accepted directory")
+	}
+}
+
+func TestWildcardMatchEdgeCases(t *testing.T) {
+	for _, test := range []struct {
+		pattern string
+		s       string
+		want    bool
+	}{
+		{"ab*bc", "abc", false},
+		{"ab*bc", "abbc", true},
+		{"ab*bc", "abxbc", true},
+		{"*foo*", "xxfooyy", true},
+		{"*foo*", "xxbaryy", false},
+		{"a*b*c", "axbyc", true},
+		{"a*b*c", "abc", true},
+		{"a*b*c", "axby", false},
+		{"*", "anything", true},
+		{"*", "", true},
+		{"abc", "abc", true},
+		{"abc", "abd", false},
+		{"a*", "a", true},
+		{"*c", "c", true},
+	} {
+		if got := wildcardMatch(test.pattern, test.s); got != test.want {
+			t.Fatalf("wildcardMatch(%q, %q)=%v want %v", test.pattern, test.s, got, test.want)
 		}
 	}
 }
