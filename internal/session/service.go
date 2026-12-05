@@ -17,17 +17,28 @@ import (
 // open --install-tmux` and the connect bootstrap so both paths install tmux in
 // exactly the same way.
 func InstallTmuxRemoteCommand() string {
-	return "if command -v apt >/dev/null 2>&1; then " +
-		"sudo -n apt update >/dev/null 2>&1 && sudo -n apt install -y tmux || " +
+	// sudo exists only in the non-root branch: slim hosts and containers often
+	// have no sudo at all, yet there the caller is typically root already and
+	// can install directly. A non-root user without sudo cannot install tmux,
+	// so that path fails early with the stable marker instead of a confusing
+	// package-manager error. brew keeps running sudo-free because it refuses
+	// root outright.
+	return "SUDO=\"\"; " +
+		"if [ \"$(id -u)\" != \"0\" ]; then " +
+		"if command -v sudo >/dev/null 2>&1; then SUDO=\"sudo -n\"; " +
+		"else echo tmux_install_failed >&2; exit 1; fi; " +
+		"fi; " +
+		"if command -v apt >/dev/null 2>&1; then " +
+		"$SUDO apt update >/dev/null 2>&1 && $SUDO apt install -y tmux || " +
 		"{ echo tmux_install_failed >&2; exit 1; }; " +
 		"elif command -v dnf >/dev/null 2>&1; then " +
-		"sudo -n dnf install -y tmux || { echo tmux_install_failed >&2; exit 1; }; " +
+		"$SUDO dnf install -y tmux || { echo tmux_install_failed >&2; exit 1; }; " +
 		"elif command -v yum >/dev/null 2>&1; then " +
-		"sudo -n yum install -y tmux || { echo tmux_install_failed >&2; exit 1; }; " +
+		"$SUDO yum install -y tmux || { echo tmux_install_failed >&2; exit 1; }; " +
 		"elif command -v apk >/dev/null 2>&1; then " +
-		"sudo -n apk add tmux || { echo tmux_install_failed >&2; exit 1; }; " +
+		"$SUDO apk add tmux || { echo tmux_install_failed >&2; exit 1; }; " +
 		"elif command -v pacman >/dev/null 2>&1; then " +
-		"sudo -n pacman -Sy --noconfirm tmux || { echo tmux_install_failed >&2; exit 1; }; " +
+		"$SUDO pacman -Sy --noconfirm tmux || { echo tmux_install_failed >&2; exit 1; }; " +
 		"elif command -v brew >/dev/null 2>&1; then " +
 		"brew install tmux || { echo tmux_install_failed >&2; exit 1; }; " +
 		"else echo tmux_missing >&2; exit 127; fi"
