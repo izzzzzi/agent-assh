@@ -8,7 +8,7 @@ import (
 	"github.com/izzzzzi/agent-assh/internal/session"
 )
 
-func TestDestructiveExecHintUsesMatchingRegisteredSID(t *testing.T) {
+func TestDestructiveExecHintDoesNotBorrowMatchingSID(t *testing.T) {
 	writeTestSessionRegistry(t, "abcdef12")
 	entry, err := session.LoadRegistry(stateBaseDir(), "abcdef12")
 	if err != nil {
@@ -24,11 +24,8 @@ func TestDestructiveExecHintUsesMatchingRegisteredSID(t *testing.T) {
 
 	got := executeTransferJSONError(t, []string{"exec", "--host", "example.com", "--", "rm", "-rf", "/tmp/x"})
 	hint, _ := got["hint"].(string)
-	if !strings.Contains(hint, "assh session exec -s abcdef12 --confirm-danger") {
-		t.Fatalf("hint=%q does not contain real SID", hint)
-	}
-	if strings.Contains(hint, "-s SID") {
-		t.Fatalf("hint still contains placeholder: %q", hint)
+	if strings.Contains(hint, "abcdef12") || strings.Contains(hint, "/tmp/x") || !strings.Contains(hint, "-s SID") {
+		t.Fatalf("unsafe confirmation hint: %q", hint)
 	}
 }
 

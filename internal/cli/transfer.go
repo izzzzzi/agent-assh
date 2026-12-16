@@ -16,6 +16,7 @@ import (
 func newTransferCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "transfer",
+		Args:          requireKnownCommand,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -49,6 +50,7 @@ func newTransferLeafCommand(use string, direction transport.SCPDirection) *cobra
 	var sid string
 	cmd := &cobra.Command{
 		Use:           use + " SOURCE DEST",
+		Short:         "Copy a file between local and remote paths",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args: func(cmd *cobra.Command, args []string) error {

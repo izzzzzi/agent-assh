@@ -9,6 +9,9 @@ type Error struct {
 	Error   string `json:"error"`
 	Message string `json:"message,omitempty"`
 	Hint    string `json:"hint,omitempty"`
+	SID     string `json:"sid,omitempty"`
+	Seq     int    `json:"seq,omitempty"`
+	JobID   string `json:"job_id,omitempty"`
 }
 
 func Marshal(v any) ([]byte, error) {

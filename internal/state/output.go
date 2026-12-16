@@ -1,7 +1,9 @@
 package state
 
 import (
+	"bufio"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 )
 
 type OutputPage struct {
+	Host       string `json:"-"`
 	OK         bool   `json:"ok"`
 	OutputID   string `json:"output_id"`
 	Stream     string `json:"stream"`
@@ -29,6 +32,10 @@ func NewOutputStore(dir string) *OutputStore {
 }
 
 func (s *OutputStore) Write(id string, stdout, stderr []byte) error {
+	return s.WriteForHost(id, stdout, stderr, "")
+}
+
+func (s *OutputStore) WriteForHost(id string, stdout, stderr []byte, host string) error {
 	if !ids.Valid(id) {
 		return errors.New("invalid output id")
 	}
@@ -41,7 +48,13 @@ func (s *OutputStore) Write(id string, stdout, stderr []byte) error {
 	if err := writePrivateFile(s.path(id, "stdout"), stdout); err != nil {
 		return err
 	}
-	return writePrivateFile(s.path(id, "stderr"), stderr)
+	if err := writePrivateFile(s.path(id, "stderr"), stderr); err != nil {
+		return err
+	}
+	if host == "" {
+		return nil
+	}
+	return writePrivateFile(filepath.Join(s.dir, id+".host"), []byte(host))
 }
 
 func (s *OutputStore) Read(id, stream string, offset, limit int) (OutputPage, error) {
@@ -58,44 +71,49 @@ func (s *OutputStore) Read(id, stream string, offset, limit int) (OutputPage, er
 		return OutputPage{}, errors.New("limit must be at least 1")
 	}
 
-	data, err := os.ReadFile(s.path(id, stream))
+	host, _ := os.ReadFile(filepath.Join(s.dir, id+".host"))
+	f, err := os.Open(s.path(id, stream))
 	if err != nil {
 		return OutputPage{}, err
 	}
-	lines := splitLines(string(data))
-	total := len(lines)
-
-	if offset >= total {
-		return OutputPage{
-			OK:         true,
-			OutputID:   id,
-			Stream:     stream,
-			Offset:     offset,
-			Limit:      limit,
-			TotalLines: total,
-			HasMore:    false,
-			Content:    "",
-		}, nil
+	defer func() { _ = f.Close() }()
+	content, total, err := readPage(f, offset, limit)
+	if err != nil {
+		return OutputPage{}, err
 	}
-
-	remaining := total - offset
-	if limit > remaining {
-		limit = remaining
+	if offset < total && limit > total-offset {
+		limit = total - offset
 	}
-	end := offset + limit
+	return OutputPage{OK: true, OutputID: id, Host: string(host), Stream: stream,
+		Offset: offset, Limit: limit, TotalLines: total, HasMore: total-offset > limit, Content: content}, nil
+}
 
-	content := strings.Join(lines[offset:end], "")
-
-	return OutputPage{
-		OK:         true,
-		OutputID:   id,
-		Stream:     stream,
-		Offset:     offset,
-		Limit:      limit,
-		TotalLines: total,
-		HasMore:    end < total,
-		Content:    content,
-	}, nil
+// ReadSlice lets even an enormous skipped line pass through a fixed-size buffer.
+func readPage(src io.Reader, offset, limit int) (string, int, error) {
+	reader := bufio.NewReader(src)
+	var body strings.Builder
+	total := 0
+	partial := false
+	for {
+		part, err := reader.ReadSlice('\n')
+		if total >= offset && total-offset < limit {
+			body.Write(part)
+		}
+		if err == bufio.ErrBufferFull {
+			partial = true
+			continue
+		}
+		if err != nil && err != io.EOF {
+			return "", 0, err
+		}
+		if len(part) > 0 || partial {
+			total++
+		}
+		if err == io.EOF {
+			return body.String(), total, nil
+		}
+		partial = false
+	}
 }
 
 func (s *OutputStore) path(id, stream string) string {
@@ -145,15 +163,4 @@ func writePrivateFile(path string, data []byte) error {
 	}
 	cleanup = false
 	return os.Chmod(path, 0o600)
-}
-
-func splitLines(content string) []string {
-	if content == "" {
-		return nil
-	}
-	parts := strings.SplitAfter(content, "\n")
-	if parts[len(parts)-1] == "" {
-		return parts[:len(parts)-1]
-	}
-	return parts
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/izzzzzi/agent-assh/internal/audit"
+	"github.com/izzzzzi/agent-assh/internal/redact"
 	"github.com/izzzzzi/agent-assh/internal/state"
 )
 
@@ -39,6 +40,9 @@ type exportManifest struct {
 
 func Export(baseDir, sid, archivePath string) (ExportResult, error) {
 	entry, err := LoadRegistry(baseDir, sid)
+	if errors.Is(err, os.ErrNotExist) {
+		entry, err = loadEntry(baseDir, "closed", sid)
+	}
 	if err != nil {
 		return ExportResult{}, err
 	}
@@ -58,6 +62,11 @@ func Export(baseDir, sid, archivePath string) (ExportResult, error) {
 		return ExportResult{}, err
 	}
 
+	log, err := os.ReadFile(filepath.Join(baseDir, "transcripts", sid, "transcript.log"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return ExportResult{}, err
+	}
+	transcript, _ := redact.Bytes(log)
 	tmp, err := os.CreateTemp(filepath.Dir(archivePath), filepath.Base(archivePath)+".tmp-*")
 	if err != nil {
 		return ExportResult{}, err
@@ -70,7 +79,7 @@ func Export(baseDir, sid, archivePath string) (ExportResult, error) {
 		}
 	}()
 
-	included, err := writeExportArchive(tmp, entry, events, outputs)
+	included, err := writeExportArchive(tmp, entry, events, outputs, transcript)
 	closeErr := tmp.Close()
 	if err != nil {
 		return ExportResult{}, err
@@ -109,7 +118,7 @@ func Export(baseDir, sid, archivePath string) (ExportResult, error) {
 
 func writeExportArchive(
 	file *os.File, entry RegistryEntry,
-	events []audit.Event, outputs []state.SessionOutputPage,
+	events []audit.Event, outputs []state.SessionOutputPage, transcript []byte,
 ) (included []string, err error) {
 	gz := gzip.NewWriter(file)
 	tw := tar.NewWriter(gz)
@@ -123,6 +132,12 @@ func writeExportArchive(
 	}()
 
 	included = []string{"manifest.json", "session.json", "audit.jsonl"}
+	if len(transcript) > 0 {
+		included = append(included, "transcript.log")
+		if err := writeTarFile(tw, "transcript.log", transcript); err != nil {
+			return nil, err
+		}
+	}
 	for _, page := range outputs {
 		included = append(included, outputArchiveName(page))
 	}
@@ -149,6 +164,7 @@ func writeExportArchive(
 		return nil, err
 	}
 	for _, page := range outputs {
+		page.Content, _ = redact.String(page.Content)
 		if err := writeJSONTarFile(tw, outputArchiveName(page), page); err != nil {
 			return nil, err
 		}
@@ -167,7 +183,7 @@ func exportAuditEvents(baseDir string, entry RegistryEntry) ([]audit.Event, erro
 		if event.User != "" && event.User != entry.User {
 			continue
 		}
-		if !strings.HasPrefix(event.Action, "session_") {
+		if !strings.HasPrefix(event.Action, "session_") && event.Action != "connect" && event.Action != "connect_reuse" {
 			continue
 		}
 		filtered = append(filtered, event)

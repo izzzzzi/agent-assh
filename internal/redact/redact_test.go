@@ -33,7 +33,7 @@ func TestRedactPatterns(t *testing.T) {
 		{"bearer", "Authorization: Bearer " + fakeOpaque, 1, "[REDACTED:bearer]", "abcdef0123456789"},
 		{"password assignment", "pass" + `word = "hunter2secret"`, 1, "[REDACTED:secret]", "hunter2secret"},
 		{"token kv", "tok" + "en=supersecretvalue123", 1, "[REDACTED:secret]", "supersecretvalue123"},
-		{"api_key colon", "api_" + "key: 'abcd1234efgh'", 1, "[REDACTED:secret]", "abcd1234efgh"},
+		{"api_key colon", "api_key: '" + fakeOpaque + "'", 1, "[REDACTED:secret]", fakeOpaque},
 		{"preserves key name", "password=hunter2", 1, "password=", ""},
 	}
 	for _, tc := range cases {

@@ -31,7 +31,8 @@ func newSessionReadCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 
 	cmd := &cobra.Command{
-		Use:           "read",
+		Use:           "read -s SID --seq N",
+		Short:         "Read a page of output by sequence number",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args: func(cmd *cobra.Command, args []string) error {
@@ -65,6 +66,9 @@ func runSessionRead(cmd *cobra.Command, opts sessionReadOptions, ssh sshOptions)
 	if err != nil {
 		return writeError(cmd, "session_not_found", err.Error(), "")
 	}
+	if err := session.Touch(stateBaseDir(), entry.SID); err != nil {
+		return writeError(cmd, "internal_error", err.Error(), "")
+	}
 	remoteCommand, err := session.ReadRemoteCommand(entry.SID, opts.seq, opts.stream, opts.offset, opts.limit)
 	if err != nil {
 		return writeInvalidArgs(cmd, err.Error(), "")
@@ -72,12 +76,12 @@ func runSessionRead(cmd *cobra.Command, opts sessionReadOptions, ssh sshOptions)
 
 	ctx, cancel := context.WithTimeout(cmd.Context(), 300*time.Second)
 	defer cancel()
-	result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 300), remoteCommand)
+	result := runSSH(ctx, sessionSSHFromEntry(entry, ssh, 300), remoteCommand)
 	if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
 		return registeredSessionLifecycleError(cmd, entry, code, sshResultErrorMessage(ctx.Err(), result))
 	}
 
-	content, total, notFound := parseSessionRead(result.Stdout)
+	content, total, rc, notFound := parseSessionRead(result.Stdout)
 	if notFound {
 		return writeError(cmd, "output_not_found", "session output not found",
 			outputNotFoundHint(entry, opts.seq))
@@ -86,20 +90,26 @@ func runSessionRead(cmd *cobra.Command, opts sessionReadOptions, ssh sshOptions)
 	if err := persistSessionReadOutput(opts, content, total); err != nil {
 		return writeError(cmd, "internal_error", err.Error(), "")
 	}
+	var out, stderr []byte
 	if opts.stream == "stdout" {
-		_ = state.NewTranscriptStore(stateBaseDir()).Append(opts.sid, opts.seq, "", []byte(content), nil)
+		out = []byte(content)
+	} else {
+		stderr = []byte(content)
 	}
+	if err := state.NewTranscriptStore(stateBaseDir()).Append(opts.sid, opts.seq, "", out, stderr); err != nil {
+		return writeError(cmd, "internal_error", err.Error(), "")
+	}
+	writeAudit("session_read", entry.SID, entry.Host, entry.User, remoteCommand, result.ExitCode,
+		countLines(result.Stdout), countLines(result.Stderr))
+	writeAuditSavings("session_read", entry.SID, entry.Host, total, countLines([]byte(content)))
+
 	if opts.raw {
 		_, err := cmd.OutOrStdout().Write([]byte(content))
 		return err
 	}
 
-	hasMore := opts.offset+opts.limit < total
-	writeAudit("session_read", entry.SID, entry.Host, entry.User, remoteCommand, result.ExitCode,
-		countLines(result.Stdout), countLines(result.Stderr))
-	writeAuditSavings("session_read", entry.SID, total, countLines([]byte(content)))
-
-	return writeJSON(cmd, response.OK{
+	hasMore := total-opts.offset > opts.limit
+	page := response.OK{
 		"ok":              true,
 		"sid":             opts.sid,
 		"seq":             opts.seq,
@@ -111,7 +121,11 @@ func runSessionRead(cmd *cobra.Command, opts sessionReadOptions, ssh sshOptions)
 		"content":         content,
 		"redacted":        redactionCount > 0,
 		"redaction_count": redactionCount,
-	})
+	}
+	if rc >= 0 {
+		page["rc"] = rc
+	}
+	return writeJSON(cmd, page)
 }
 
 func validateSessionReadArgs(cmd *cobra.Command, opts sessionReadOptions) error {
@@ -154,10 +168,10 @@ func persistSessionReadOutput(opts sessionReadOptions, content string, total int
 	})
 }
 
-func parseSessionRead(stdout []byte) (string, int, bool) {
+func parseSessionRead(stdout []byte) (string, int, int, bool) {
 	text := string(stdout)
 	if strings.TrimSpace(text) == "__ASSH_NOT_FOUND__" {
-		return "", 0, true
+		return "", 0, -1, true
 	}
 	const marker = "__ASSH_TOTAL_LINES__="
 	idx := strings.LastIndex(text, "\n"+marker)
@@ -170,11 +184,16 @@ func parseSessionRead(stdout []byte) (string, int, bool) {
 		idx = 0
 		totalText = text[len(marker):]
 	default:
-		return text, countLines(stdout), false
+		return text, countLines(stdout), -1, false
 	}
-	total, err := strconv.Atoi(strings.TrimSpace(totalText))
+	totalText, status, _ := strings.Cut(strings.TrimSpace(totalText), ":")
+	rc, err := strconv.Atoi(status)
+	if err != nil || rc < 0 || rc > 255 {
+		rc = -1
+	}
+	total, err := strconv.Atoi(totalText)
 	if err != nil {
 		total = countLines([]byte(text[:idx]))
 	}
-	return text[:idx], total, false
+	return text[:idx], total, rc, false
 }

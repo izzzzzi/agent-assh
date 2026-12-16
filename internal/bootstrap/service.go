@@ -2,7 +2,7 @@ package bootstrap
 
 import (
 	"context"
-	"encoding/json"
+
 	"errors"
 	"os/exec"
 	"sort"
@@ -18,6 +18,8 @@ const keyCheckCommand = "true"
 var probeCommand = capabilities.ProbeCommand()
 
 type Request struct {
+	skipSID         string
+	ClientID        string
 	Host            string
 	User            string
 	Port            int
@@ -121,55 +123,24 @@ func (s Service) Run(ctx context.Context, req Request) (Result, error) {
 		ForcePTY:      req.ForcePTY,
 	}
 
-	keyDeployed := false
-	keyResult := s.RunSSH(ctx, target, keyCheckCommand)
-	if code := sshErrorCode(ctx.Err(), keyResult); code != "" {
-		if code != "auth_failed" {
-			return Result{}, Error{Code: code, Message: sshErrorMessage(ctx.Err(), keyResult)}
-		}
-		if req.PasswordEnv == "" {
-			return Result{}, Error{
-				Code:    "auth_failed",
-				Message: "key login failed and no password env was provided",
-				Hint:    "retry with -E PASSWORD_ENV or configure SSH keys",
-			}
-		}
-		if s.LookupEnv == nil {
-			return Result{}, Error{Code: "internal_error", Message: "environment lookup is not configured"}
-		}
-		password, ok := s.LookupEnv(req.PasswordEnv)
-		if !ok || password == "" {
-			return Result{}, Error{
-				Code:    "auth_failed",
-				Message: "password env is empty",
-				Hint:    "set " + req.PasswordEnv + " before running connect",
-			}
-		}
-		if s.DeployPassword == nil {
-			return Result{}, Error{Code: "internal_error", Message: "password deployer is not configured"}
-		}
-		if err := s.DeployPassword(ctx, password, target, req.Identity); err != nil {
-			return Result{}, Error{Code: "key_deploy_failed", Message: err.Error()}
-		}
-		keyDeployed = true
-
-		verify := s.RunSSH(ctx, target, keyCheckCommand)
-		if code := sshErrorCode(ctx.Err(), verify); code != "" {
-			return Result{}, Error{
-				Code:    "key_deploy_failed",
-				Message: "key deployment completed but key login verification failed",
-			}
-		}
+	keyDeployed, err := s.authenticate(ctx, req, target)
+	if err != nil {
+		return Result{}, err
 	}
 
-	// Reuse runs after authentication so a stale or wrong credential is reported
-	// the same way it always was, and only a proven-good login can hand back an
-	// existing session. It runs before the probe so a reused session skips the
-	// tmux install check and the GC sweep entirely — the session is already
-	// alive, which is stronger evidence than the probe would produce.
+	// Check authentication before handing back any persistent session.
 	if req.Reuse {
 		if entry, ok := s.reuseSession(ctx, req, target); ok {
+			if err := session.Touch(req.StateDir, entry.SID); err != nil {
+				return Result{}, Error{Code: "internal_error", Message: err.Error()}
+			}
+			req.skipSID = entry.SID
+			deleted, failures, err := s.runGC(ctx, req, target)
+			if err != nil {
+				return Result{}, err
+			}
 			return Result{
+				GCDeleted: deleted, GCErrors: failures,
 				OK:           true,
 				Host:         entry.Host,
 				User:         entry.User,
@@ -185,6 +156,51 @@ func (s Service) Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	return s.finishAfterAuth(ctx, req, target, keyDeployed)
+}
+
+func (s Service) authenticate(ctx context.Context, req Request, target SSHTarget) (bool, error) {
+	keyDeployed := false
+	keyResult := s.RunSSH(ctx, target, keyCheckCommand)
+	if code := sshErrorCode(ctx.Err(), keyResult); code != "" {
+		if code != "auth_failed" {
+			return false, Error{Code: code, Message: sshErrorMessage(ctx.Err(), keyResult)}
+		}
+		if req.PasswordEnv == "" {
+			return false, Error{
+				Code:    "auth_failed",
+				Message: "key login failed and no password env was provided",
+				Hint:    "retry with -E PASSWORD_ENV or configure SSH keys",
+			}
+		}
+		if s.LookupEnv == nil {
+			return false, Error{Code: "internal_error", Message: "environment lookup is not configured"}
+		}
+		password, ok := s.LookupEnv(req.PasswordEnv)
+		if !ok || password == "" {
+			return false, Error{
+				Code:    "auth_failed",
+				Message: "password env is empty",
+				Hint:    "set " + req.PasswordEnv + " before running connect",
+			}
+		}
+		if s.DeployPassword == nil {
+			return false, Error{Code: "internal_error", Message: "password deployer is not configured"}
+		}
+		if err := s.DeployPassword(ctx, password, target, req.Identity); err != nil {
+			return false, Error{Code: "key_deploy_failed", Message: err.Error()}
+		}
+		keyDeployed = true
+
+		verify := s.RunSSH(ctx, target, keyCheckCommand)
+		if code := sshErrorCode(ctx.Err(), verify); code != "" {
+			return false, Error{
+				Code:    "key_deploy_failed",
+				Message: "key deployment completed but key login verification failed",
+			}
+		}
+	}
+
+	return keyDeployed, nil
 }
 
 // reuseSession looks for an already-open session for the same target so
@@ -209,7 +225,7 @@ func (s Service) reuseSession(ctx context.Context, req Request, target SSHTarget
 		if !reusableTarget(entry, req) {
 			continue
 		}
-		if (session.Metadata{CreatedAt: entry.CreatedAt, TTLSeconds: entry.TTLSeconds}).Expired(now) {
+		if entry.Expired(now) {
 			continue
 		}
 		candidates = append(candidates, entry)
@@ -236,22 +252,10 @@ func (s Service) reuseSession(ctx context.Context, req Request, target SSHTarget
 	return session.RegistryEntry{}, false
 }
 
-// reusableTarget reports whether a registry entry points at the same target the
-// caller asked for. Identity is compared only when both sides carry one: an
-// empty identity means "whatever ssh defaults to", so treating it as a distinct
-// credential would refuse to reuse a session that a later command would happily
-// drive, since every session command re-reads connection details from the
-// registry rather than from the current invocation.
-func reusableTarget(entry session.RegistryEntry, req Request) bool {
-	if entry.Host != req.Host || entry.User != req.User || entry.Port != req.Port {
-		return false
-	}
-	if entry.Identity != "" && req.Identity != "" && entry.Identity != req.Identity {
-		return false
-	}
-	// A session keeps the profile it was opened with, so handing back one with a
-	// different profile would silently widen or narrow what the caller asked for.
-	return entry.Profile == req.Profile
+func reusableTarget(e session.RegistryEntry, r Request) bool {
+	return !e.Opening && e.ClientID == r.ClientID && e.Label == r.SessionName &&
+		e.Host == r.Host && e.User == r.User && e.Port == r.Port && e.Identity == r.Identity &&
+		e.Jump == r.Jump && e.ForcePTY == r.ForcePTY && e.HostKeyPolicy == r.HostKeyPolicy && e.Profile == r.Profile
 }
 
 // nextCommands builds the per-session command templates returned to agents.
@@ -261,7 +265,7 @@ func reusableTarget(entry session.RegistryEntry, req Request) bool {
 func nextCommands(sid string) map[string]string {
 	return map[string]string{
 		"exec":  `assh session exec -s ` + sid + ` -- pwd`,
-		"read":  "assh session read -s " + sid + " --seq 1 --limit 50",
+		"read":  "assh session read -s " + sid + " --seq SEQ --limit 50",
 		"list":  "assh session list",
 		"close": "assh session close -s " + sid,
 	}
@@ -291,22 +295,21 @@ func (s Service) finishAfterAuth(ctx context.Context, req Request, target SSHTar
 	if err != nil {
 		return Result{}, Error{Code: "internal_error", Message: err.Error()}
 	}
-	metadata := session.NewMetadata(sid, req.SessionName, req.TTL, "")
-	metaJSON, err := json.Marshal(metadata)
-	if err != nil {
-		return Result{}, Error{Code: "internal_error", Message: err.Error()}
-	}
-	openCommand, err := session.OpenRemoteCommand(string(metaJSON), metadata.TmuxName)
+	metadata := session.NewMetadata(sid, req.SessionName, req.TTL, req.ClientID)
+	entry := session.RegistryEntry{Host: req.Host, User: req.User, Port: req.Port, Identity: req.Identity,
+		Jump: req.Jump, HostKeyPolicy: req.HostKeyPolicy, ForcePTY: req.ForcePTY, Profile: req.Profile}
+	openCommand, err := session.PrepareOpen(req.StateDir, metadata, &entry)
 	if err != nil {
 		return Result{}, Error{Code: "internal_error", Message: err.Error()}
 	}
 	openResult := s.RunSSH(ctx, target, openCommand)
 	if code := sshErrorCode(ctx.Err(), openResult); code != "" {
-		return Result{}, Error{Code: code, Message: sshErrorMessage(ctx.Err(), openResult)}
+		return Result{}, Error{Code: code, Message: sshErrorMessage(ctx.Err(), openResult), Hint: session.RecoveryHint(sid)}
 	}
 
-	if err := s.saveOpenRegistry(req, metadata); err != nil {
-		return Result{}, err
+	entry.Opening = false
+	if err := session.SaveRegistry(req.StateDir, entry); err != nil {
+		return Result{}, Error{Code: "internal_error", Message: err.Error(), Hint: session.RecoveryHint(sid)}
 	}
 
 	return Result{
@@ -342,30 +345,6 @@ func (s Service) ensureTmux(ctx context.Context, req Request, target SSHTarget, 
 	return true, nil
 }
 
-// saveOpenRegistry persists the registry entry for a freshly opened session.
-func (s Service) saveOpenRegistry(req Request, metadata session.Metadata) error {
-	entry := session.RegistryEntry{
-		SID:           metadata.SID,
-		Label:         metadata.Label,
-		Host:          req.Host,
-		User:          req.User,
-		Port:          req.Port,
-		Identity:      req.Identity,
-		Jump:          req.Jump,
-		HostKeyPolicy: req.HostKeyPolicy,
-		ForcePTY:      req.ForcePTY,
-		TmuxName:      metadata.TmuxName,
-		CreatedAt:     metadata.CreatedAt,
-		TTLSeconds:    metadata.TTLSeconds,
-		Seq:           0,
-		Profile:       req.Profile,
-	}
-	if err := session.SaveRegistry(req.StateDir, entry); err != nil {
-		return Error{Code: "internal_error", Message: err.Error()}
-	}
-	return nil
-}
-
 func (s Service) runGC(ctx context.Context, req Request, target SSHTarget) ([]string, []GCError, error) {
 	if req.SkipGC {
 		return nil, nil, nil
@@ -382,11 +361,11 @@ func (s Service) runGC(ctx context.Context, req Request, target SSHTarget) ([]st
 		if entry.Host != req.Host || entry.User != req.User || entry.Port != req.Port {
 			continue
 		}
-		if req.GCOlderThan > 0 && !entry.CreatedAt.Add(req.GCOlderThan).Before(now) {
+		if entry.SID == req.skipSID || entry.ClientID != req.ClientID || !entry.IdleSince().Add(req.GCOlderThan).Before(now) {
 			continue
 		}
 
-		command, err := session.GCRemoteCommand(entry.SID, entry.TmuxName)
+		command, err := session.GCRemoteCommand(entry.SID, entry.TmuxName, req.GCOlderThan)
 		if err != nil {
 			gcErrors = append(gcErrors, GCError{SID: entry.SID, Error: err.Error()})
 			continue
@@ -401,7 +380,7 @@ func (s Service) runGC(ctx context.Context, req Request, target SSHTarget) ([]st
 			gcErrors = append(gcErrors, GCError{SID: entry.SID, Error: sshErrorMessage(ctx.Err(), result)})
 			continue
 		}
-		if err := session.DeleteRegistry(req.StateDir, entry.SID); err != nil {
+		if err := session.ArchiveRegistry(req.StateDir, entry.SID); err != nil {
 			gcErrors = append(gcErrors, GCError{SID: entry.SID, Error: err.Error()})
 			continue
 		}
@@ -491,8 +470,11 @@ func validate(req Request) error {
 	if req.Timeout <= 0 {
 		return Error{Code: "invalid_args", Message: "timeout must be greater than 0"}
 	}
-	if req.TTL <= 0 {
-		return Error{Code: "invalid_args", Message: "ttl must be greater than 0"}
+	if !req.SkipGC && req.GCOlderThan < time.Second {
+		return Error{Code: "invalid_args", Message: "gc-older-than must be at least one second"}
+	}
+	if req.TTL < time.Second {
+		return Error{Code: "invalid_args", Message: "ttl must be at least one second"}
 	}
 	switch req.HostKeyPolicy {
 	case "accept-new", "strict", "no-check":

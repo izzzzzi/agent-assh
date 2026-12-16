@@ -377,13 +377,13 @@ func TestReusableTargetIdentityRules(t *testing.T) {
 				return e
 			}(),
 			req:  base,
-			want: true,
+			want: false,
 		},
 		{
 			name:  "request identity empty means ssh default",
 			entry: liveEntry(base, "aabbccdd", time.Now().UTC()),
 			req:   func() Request { r := base; r.Identity = ""; return r }(),
-			want:  true,
+			want:  false,
 		},
 	}
 	for _, test := range tests {
@@ -402,7 +402,7 @@ func TestNextCommandsExposeSessionLifecycle(t *testing.T) {
 	got := nextCommands("f7a2b3c4")
 	want := map[string]string{
 		"exec":  `assh session exec -s f7a2b3c4 -- pwd`,
-		"read":  "assh session read -s f7a2b3c4 --seq 1 --limit 50",
+		"read":  "assh session read -s f7a2b3c4 --seq SEQ --limit 50",
 		"list":  "assh session list",
 		"close": "assh session close -s f7a2b3c4",
 	}

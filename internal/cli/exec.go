@@ -14,9 +14,7 @@ import (
 	"github.com/izzzzzi/agent-assh/internal/audit"
 	"github.com/izzzzzi/agent-assh/internal/ids"
 	"github.com/izzzzzi/agent-assh/internal/redact"
-	"github.com/izzzzzi/agent-assh/internal/remote"
 	"github.com/izzzzzi/agent-assh/internal/response"
-	"github.com/izzzzzi/agent-assh/internal/session"
 	"github.com/izzzzzi/agent-assh/internal/state"
 	"github.com/izzzzzi/agent-assh/internal/transport"
 	"github.com/spf13/cobra"
@@ -27,7 +25,8 @@ func newExecCommand() *cobra.Command {
 	var noRedact bool
 
 	cmd := &cobra.Command{
-		Use:           "exec -- command",
+		Use:           "exec [flags] -- 'command'",
+		Short:         "Run once and return output_id and exit_code",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.ArbitraryArgs,
@@ -49,7 +48,8 @@ func newExecCommand() *cobra.Command {
 			} else if result.Dangerous {
 				return writeError(cmd, "dangerous_command_requires_confirmation",
 					"command looks destructive; assh exec does not support --confirm-danger",
-					destructiveCommandHint(ssh, remoteCommand(args), result.Message))
+					result.Message+". Ask the user first. Only after approval use "+
+						"`assh session exec -s SID --confirm-danger -- 'command'` in your own session")
 			}
 
 			ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(ssh.TimeoutSecond)*time.Second)
@@ -76,7 +76,7 @@ func newExecCommand() *cobra.Command {
 			}
 
 			store := state.NewOutputStore(filepath.Join(stateBaseDir(), "outputs"))
-			if err := store.Write(outputID, stdout, stderr); err != nil {
+			if err := store.WriteForHost(outputID, stdout, stderr, ssh.Host); err != nil {
 				return writeError(cmd, "internal_error", err.Error(), "")
 			}
 			stdoutLines := countLines(stdout)
@@ -100,25 +100,6 @@ func newExecCommand() *cobra.Command {
 	return cmd
 }
 
-func destructiveCommandHint(ssh sshOptions, command string, reason string) string {
-	entries, err := session.ListRegistry(stateBaseDir())
-	if err == nil {
-		for _, entry := range entries {
-			if entry.Host != ssh.Host || entry.User != ssh.User || entry.Port != ssh.Port {
-				continue
-			}
-			if entry.Identity != "" && ssh.Identity != "" && entry.Identity != ssh.Identity {
-				continue
-			}
-			return "open registered session " + entry.SID + " and rerun: " +
-				"assh session exec -s " + entry.SID + " --confirm-danger -- " +
-				remote.SingleQuote(command) + "; if intentional: " + reason
-		}
-	}
-	return "open a session and rerun with `assh session exec -s SID --confirm-danger -- " +
-		remote.SingleQuote(command) + "` if intentional: " + reason
-}
-
 func newReadCommand() *cobra.Command {
 	var outputID string
 	var stream string
@@ -127,7 +108,8 @@ func newReadCommand() *cobra.Command {
 	var raw bool
 
 	cmd := &cobra.Command{
-		Use:           "read",
+		Use:           "read --id OUTPUT_ID",
+		Short:         "Read local output by output_id",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -154,7 +136,7 @@ func newReadCommand() *cobra.Command {
 				return writeError(cmd, "output_not_found", err.Error(), "")
 			}
 			servedLines := countLines([]byte(page.Content))
-			writeAuditSavings("read", "", page.TotalLines, servedLines)
+			writeAuditSavings("read", "", page.Host, page.TotalLines, servedLines)
 			if raw {
 				_, _ = cmd.OutOrStdout().Write([]byte(page.Content))
 				return nil
@@ -223,6 +205,9 @@ func remoteCommandResultErrorCode(ctxErr error, result transport.Result) string 
 // remote command may legitimately exit 255 too. allowRemoteExit255 selects which
 // reading applies, and stderr is inspected first to catch ssh's own diagnostics.
 func classifySSHResult(ctxErr error, result transport.Result, allowRemoteExit255 bool) string {
+	if errors.Is(result.Err, transport.ErrOutputLimit) {
+		return "output_too_large"
+	}
 	if ctxErr != nil {
 		return "timeout"
 	}
@@ -275,6 +260,10 @@ func lifecycleResultErrorCode(ctxErr error, result transport.Result) string {
 	}
 	stderr := strings.ToLower(strings.TrimSpace(string(result.Stderr)))
 	switch {
+	case strings.Contains(stderr, "session_busy"):
+		return "session_busy"
+	case strings.Contains(stderr, "metadata_validation_failed"):
+		return "metadata_validation_failed"
 	case strings.Contains(stderr, "tmux_missing"):
 		return "tmux_missing"
 	case strings.Contains(stderr, "tmux_install_failed"):
@@ -336,10 +325,10 @@ func writeAudit(action, sid, host, user, command string, exitCode int, stdoutLin
 
 // writeAuditSavings records a read action with raw vs served line counts for the
 // `audit --savings` aggregate. action is typically "read" or "session_read".
-func writeAuditSavings(action, sid string, rawLines, servedLines int) {
+func writeAuditSavings(action, sid, host string, rawLines, servedLines int) {
 	_ = audit.Write(filepath.Join(stateBaseDir(), "audit", "audit.jsonl"), audit.Event{
-		Action:      action,
-		SID:         sid,
+		Action: action,
+		SID:    sid, Host: host,
 		RawLines:    rawLines,
 		ServedLines: servedLines,
 	})

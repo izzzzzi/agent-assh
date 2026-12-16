@@ -11,6 +11,9 @@ const root = path.join(__dirname, '..');
 const pkg = require(path.join(root, 'package.json'));
 const nativeDir = path.join(root, 'native');
 
+for (const file of ['scripts/install.js', 'scripts/platform.js', 'skills/assh/SKILL.md', 'skills/assh/references/*.md']) {
+  assert.ok(pkg.files.includes(file), `package must include ${file}`);
+}
 assert.ok(pkg.files.includes('AGENT_INSTRUCTIONS.md'), 'package files must include AGENT_INSTRUCTIONS.md');
 assert.ok(pkg.files.includes('SYSTEM_PROMPT_snippet.md'), 'package files must include SYSTEM_PROMPT_snippet.md');
 

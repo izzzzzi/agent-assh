@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -362,7 +363,7 @@ func TestWritePrivateFileReplacesDirectoryAtDestination(t *testing.T) {
 	}
 }
 
-func TestSplitLines(t *testing.T) {
+func TestReadPageLines(t *testing.T) {
 	tests := []struct {
 		name    string
 		content string
@@ -378,8 +379,9 @@ func TestSplitLines(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := splitLines(tt.content); !slicesEqual(got, tt.want) {
-				t.Fatalf("splitLines(%q) = %#v, want %#v", tt.content, got, tt.want)
+			got, total, err := readPage(strings.NewReader(tt.content), 0, 100)
+			if err != nil || total != len(tt.want) || got != tt.content {
+				t.Fatalf("got %q %d %v", got, total, err)
 			}
 		})
 	}
@@ -387,4 +389,11 @@ func TestSplitLines(t *testing.T) {
 
 func maxInt() int {
 	return int(^uint(0) >> 1)
+}
+
+func TestReadPageSkipsHugeUnterminatedFragments(t *testing.T) {
+	body, n, err := readPage(strings.NewReader(strings.Repeat("x", 1<<20)+"\nend"), 1, 1)
+	if err != nil || n != 2 || body != "end" {
+		t.Fatalf("%q %d %v", body, n, err)
+	}
 }

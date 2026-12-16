@@ -10,7 +10,7 @@
     {
       "name": "assh",
       "description": "Teaches the agent to use the assh CLI for SSH: sessions, paginated output, file transfer.",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "source": "./skills",
       "skills": "./",
       "category": "development",

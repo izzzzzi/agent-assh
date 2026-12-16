@@ -11,11 +11,11 @@ assh session exec -s SID -- "pwd"
 | --- | --- |
 | `-t SECONDS` | how long to wait for the command (default 300) |
 | `--stdin` | forward piped stdin (4 MiB max) |
-| `--before CMD`, `--after CMD` | run around the main command in the same shell |
+| `--before CMD`, `--after CMD` | failed before skips main, after preserves the primary exit code |
 | `--confirm-danger` | run a command the safety classifier blocked, after the user agreed |
 
 The command runs in the session's tmux shell, so `cd`, `export` and shell
-functions persist. Commands run strictly one after another.
+functions persist. Commands containing an explicit `exit` run in a subshell. Commands run strictly one after another.
 
 ## read
 
@@ -36,10 +36,11 @@ returns `output_not_found`.
 
 ## Timeouts
 
-A `timeout` error means assh stopped waiting. The command keeps running in the
-shell and blocks the commands after it. Read its `seq` later, or cancel it
-yourself (`assh session ps`, `assh session kill`). For work longer than the
-wait, start it as a job.
+A `timeout` means assh stopped waiting. The command may still block the shell.
+Use the returned `sid` and `seq` with `session read`. A numeric `rc` confirms
+completion, including nonzero exits. Missing `rc` leaves the outcome unknown
+even if `has_more` is false. Never resubmit blindly. If an asynchronous launch
+times out, inspect the returned `job_id` with `session job-status`.
 
 ## Jobs
 
@@ -70,9 +71,24 @@ assh session kill -s SID --pid 1234 --signal KILL
 
 ```bash
 assh session list                           # sid, host, seq, expired
+assh session discover -s SID                # remote tmux inventory via this target
+assh session export -s SID --fetch          # before close, fetch completed numbered streams
 assh session close -s SID                   # kills tmux, removes remote files
-assh session gc --older-than 24h --execute  # without --execute it only lists
+assh session gc -s SID --older-than 24h     # preview one idle candidate
+assh session gc -s SID --older-than 24h --execute  # after checking ownership and backups
 ```
+
+Export without `--fetch` works offline even after close. It contains available
+transcript, audit events and cached pages. Sequence gaps or unfinished commands
+stop `--fetch`. Review archives for secrets before sharing. Local history remains
+until manually removed. Review closed history after 30 days and archive what
+you need. Remote cleanup never prunes local history.
+
+`opening:true` means that remote creation was not confirmed. A lost connection
+can leave a live session. Inspect the target before retrying. `owned` matches
+`ASSH_CLIENT_ID` or the Codex thread ID. GC checks remote activity and skips
+attached clients, extra panes and outstanding commands. Review `errors` even on success.
+Automatic GC runs on connect for the same owner and target after 24h of inactivity.
 
 `expired:false` in `session list` reflects the TTL only. A session can still be
 dead on the server; then exec returns `session_unreachable` or `session_stale`
@@ -84,7 +100,7 @@ and you reconnect.
 | --- | --- | --- |
 | `session_not_found` | unknown or closed sid | reconnect |
 | `session_unreachable`, `session_stale` | tmux session or host is gone | reconnect, stop retrying the sid |
-| `timeout` | wait window exceeded | command still runs; see Timeouts |
+| `timeout` | wait window exceeded | check completion; see Timeouts |
 | `command_status_unknown` | exec ended without a result | read the `seq` named in the hint before retrying |
 | `stdin_pipe_unsupported` | input was piped without `--stdin` | add `--stdin` or upload with `transfer put` |
 | `stdin_too_large` | more than 4 MiB piped | upload with `transfer put` |

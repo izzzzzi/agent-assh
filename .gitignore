@@ -1,6 +1,6 @@
 .DS_Store
-bin/
-!bin/assh.js
+/bin/*
+!/bin/assh.js
 native/
 .gocache/
 dist/
@@ -9,8 +9,21 @@ dist/
 # Historical scratch directory is local-only; tracked design records under docs/superpowers remain visible.
 .worktrees/
 
-# Session-analysis exports may contain hostnames, IPs, and credentials. Keep raw
-# captures and generated dashboards out of commits; retain the Markdown findings.
-analysis/*.json
-analysis/*.jsonl
-analysis/dashboard.html
+# Local agent history, credentials, and generated outputs
+/.workbuddy-ai/
+/analysis/
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.log
+*.test
+*.tgz
+node_modules/
+__pycache__/
+/assh
+/assh.exe
+/assh-dev
+/assh-dev.exe

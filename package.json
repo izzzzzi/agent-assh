@@ -1,6 +1,6 @@
 {
   "name": "agent-assh",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "SSH workflow helper for LLM agents",
   "license": "MIT",
   "repository": {
@@ -33,10 +33,13 @@
   },
   "files": [
     "bin/assh.js",
-    "scripts",
+    "scripts/install.js",
+    "scripts/platform.js",
+    "skills/assh/SKILL.md",
+    "skills/assh/references/*.md",
     "README.md",
     "README.en.md",
-    "docs/assh-architecture.png",
+    "SECURITY.md",
     "AGENT_INSTRUCTIONS.md",
     "SYSTEM_PROMPT_snippet.md",
     "LICENSE"

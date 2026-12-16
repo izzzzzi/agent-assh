@@ -18,6 +18,7 @@ import (
 func newForwardCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "forward",
+		Args:          requireKnownCommand,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -42,6 +43,7 @@ func newForwardStartCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "start",
+		Short:         "Open a tunnel",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -96,6 +98,7 @@ func newForwardStatusCommand() *cobra.Command {
 	var name string
 	cmd := &cobra.Command{
 		Use:           "status",
+		Short:         "Check a tunnel",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -123,6 +126,7 @@ func newForwardStopCommand() *cobra.Command {
 	var name string
 	cmd := &cobra.Command{
 		Use:           "stop",
+		Short:         "Close a tunnel",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,

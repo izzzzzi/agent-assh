@@ -8,6 +8,7 @@ import (
 
 	"github.com/izzzzzi/agent-assh/internal/ids"
 	"github.com/izzzzzi/agent-assh/internal/remote"
+	"github.com/izzzzzi/agent-assh/internal/response"
 	"github.com/izzzzzi/agent-assh/internal/session"
 	"github.com/spf13/cobra"
 )
@@ -18,7 +19,8 @@ func newSessionExecAsyncCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 
 	cmd := &cobra.Command{
-		Use:           "exec-async",
+		Use:           "exec-async -s SID [flags] -- 'command'",
+		Short:         "Start a background job and return job_id",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -54,6 +56,9 @@ func newSessionExecAsyncCommand() *cobra.Command {
 			if err != nil {
 				return writeError(cmd, "internal_error", err.Error(), "")
 			}
+			if err := session.Touch(stateBaseDir(), entry.SID); err != nil {
+				return writeError(cmd, "internal_error", err.Error(), "")
+			}
 			jobName := "assh_job_" + jobID
 
 			// The launch is a detached tmux new-window, so 30s is ample; the job
@@ -62,12 +67,14 @@ func newSessionExecAsyncCommand() *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
 
-			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
+			statusCmd := "assh session job-status -s " + sid + " --job-id " + jobID
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh, 30), remoteCommand)
 			if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
 				if code == "timeout" {
-					return writeError(cmd, "timeout", sshResultErrorMessage(ctx.Err(), result),
-						"async launch timed out; do not assume the job started; inspect `assh session job-status` "+
-							"only if a job id was returned")
+					return writeFailure(cmd, response.Error{
+						Error: code, Message: sshResultErrorMessage(ctx.Err(), result), SID: sid, JobID: jobID,
+						Hint: "launch unconfirmed. Do not relaunch. Check `" + statusCmd + "`",
+					})
 				}
 				return registeredSessionLifecycleError(cmd, entry, code, sshResultErrorMessage(ctx.Err(), result))
 			}
@@ -80,7 +87,7 @@ func newSessionExecAsyncCommand() *cobra.Command {
 				"job_id":     jobID,
 				"job_name":   jobName,
 				"session":    entry.Label,
-				"status_cmd": "assh session job-status -s " + sid + " --job-id " + jobID,
+				"status_cmd": statusCmd,
 				"cancel_cmd": "assh session job-cancel -s " + sid + " --job-id " + jobID,
 			})
 		},
@@ -101,7 +108,8 @@ func newSessionJobStatusCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 
 	cmd := &cobra.Command{
-		Use:           "job-status",
+		Use:           "job-status -s SID --job-id JOB",
+		Short:         "Check a job and read its latest output",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -128,16 +136,22 @@ func newSessionJobStatusCommand() *cobra.Command {
 				return writeError(cmd, "session_not_found", err.Error(), "")
 			}
 
+			if err := session.Touch(stateBaseDir(), entry.SID); err != nil {
+				return writeError(cmd, "internal_error", err.Error(), "")
+			}
 			jobName := "assh_job_" + jobID
 			remoteCommand := jobStatusRemoteCommand(sid, jobName, lines)
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
-			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh, 30), remoteCommand)
+			if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}
 
 			job := parseJobState(result.Stdout)
+			if job.status == "unknown" {
+				return writeError(cmd, "job_status_unknown", "missing or invalid job state", "check the job before retrying")
+			}
 			output, redactionCount := applyReadRedaction(job.output, noRedact)
 			if raw {
 				_, _ = cmd.OutOrStdout().Write([]byte(output))
@@ -177,7 +191,8 @@ func newSessionJobCancelCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 
 	cmd := &cobra.Command{
-		Use:           "job-cancel",
+		Use:           "job-cancel -s SID --job-id JOB",
+		Short:         "Cancel a background job",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -203,12 +218,15 @@ func newSessionJobCancelCommand() *cobra.Command {
 			remoteCommand := jobCancelRemoteCommand(sid, entry.TmuxName, "assh_job_"+jobID)
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
-			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh, 30), remoteCommand)
+			if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}
 
 			job := parseJobState(result.Stdout)
+			if job.status == "unknown" {
+				return writeError(cmd, "job_status_unknown", "missing or invalid job state", "check the job before retrying")
+			}
 			if job.status == "not_found" {
 				return writeError(cmd, "job_not_found", "no such job in session "+sid,
 					"use the job_id returned by `assh session exec-async`")
@@ -256,7 +274,7 @@ func execAsyncRemoteCommand(sid, tmuxName, jobName, command string, timeout int)
 		launcher = "sh " + runFile
 	}
 	return strings.Join([]string{
-		"mkdir -p " + dir + "/",
+		"umask 077", "mkdir -p " + dir + "/",
 		"printf '%s\\n' " + remote.SingleQuote(command) + " > " + scriptFile,
 		"printf '%s\\n' " + remote.SingleQuote(runner) + " > " + runFile,
 		"tmux new-window -d -t " + remote.SingleQuote(tmuxName) + " -n " + remote.SingleQuote(jobName) +
@@ -282,8 +300,9 @@ func jobStatusRemoteCommand(sid, jobName string, lines int) string {
 func jobCancelRemoteCommand(sid, tmuxName, jobName string) string {
 	dir := jobDir(sid, jobName)
 	return "test -f " + dir + "/cmd.sh || { echo " + jobStateMarker + "not_found; exit 0; }; " +
-		"test -s " + dir + "/rc || { tmux kill-window -t " + remote.SingleQuote(tmuxName+":"+jobName) +
-		" 2>/dev/null; : > " + dir + "/cancelled; }; " +
+		"test -s " + dir + "/rc || test -f " + dir + "/cancelled || { tmux kill-window -t " +
+		remote.SingleQuote("="+tmuxName+":="+jobName) +
+		" || exit 4; : > " + dir + "/cancelled || exit 4; }; " +
 		jobStateSnippet(dir)
 }
 
@@ -299,42 +318,19 @@ func parseJobState(stdout []byte) jobState {
 	text := string(stdout)
 	idx := strings.LastIndex(text, jobStateMarker)
 	if idx < 0 {
-		return jobState{status: "running", output: text}
+		return jobState{status: "unknown"}
 	}
 	state := strings.TrimSpace(text[idx+len(jobStateMarker):])
 	job := jobState{status: state, output: strings.TrimSuffix(text[:idx], "\n")}
 	if value, ok := strings.CutPrefix(state, "rc:"); ok {
 		job.status = "completed"
-		job.rc, _ = strconv.Atoi(strings.TrimSpace(value))
+		rc, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || rc < 0 || rc > 255 {
+			return jobState{status: "unknown"}
+		}
+		job.rc = rc
+	} else if state != "running" && state != "cancelled" && state != "not_found" {
+		return jobState{status: "unknown"}
 	}
 	return job
-}
-
-// execSyncRemoteCommandPTY runs a command synchronously using temp script + tmux new-window.
-// Used instead of ExecRemoteCommand when ForcePTY is active (PTY-gated hosts like RunPod).
-// The runner merges stderr into stdout, so the stderr stream is always empty.
-func execSyncRemoteCommandPTY(sid, tmuxName string, seq int, command string, waitSeconds int) string {
-	sessionDir := "~/.assh/sessions/" + sid
-	dir := jobDir(sid, "exec_"+strconv.Itoa(seq))
-	outFile := dir + "/output.log"
-	rcFile := dir + "/rc"
-	scriptFile := dir + "/cmd.sh"
-	sessionOut := sessionDir + "/" + strconv.Itoa(seq) + ".out"
-	sessionErr := sessionDir + "/" + strconv.Itoa(seq) + ".err"
-	sessionRC := sessionDir + "/" + strconv.Itoa(seq) + ".rc"
-	lineCount := "awk 'END{print NR}'"
-	return strings.Join([]string{
-		"mkdir -p " + dir + "/",
-		"printf '%s\\n' " + remote.SingleQuote(command) + " > " + scriptFile,
-		"rm -f " + rcFile,
-		"tmux new-window -d -t " + remote.SingleQuote(tmuxName) +
-			" -n exec sh -c 'if command -v bash >/dev/null 2>&1; then bash " +
-			scriptFile + "; else sh " + scriptFile + "; fi > " + outFile + " 2>&1; echo $? > " + rcFile + "'",
-		"i=0; while [ $i -lt " + strconv.Itoa(waitSeconds) + " ] && [ ! -f " + rcFile + " ]; do i=$((i+1)); sleep 1; done",
-		"test -f " + rcFile + " || { echo __ASSH_TIMEOUT__; exit 124; }",
-		"cp " + outFile + " " + sessionOut + " && : > " + sessionErr + " && cp " + rcFile + " " + sessionRC,
-		"printf '__ASSH_RC__=%s\\n' \"$(cat " + rcFile + ")\"",
-		"printf '__ASSH_STDOUT_LINES__=%s\\n' \"$(" + lineCount + " " + outFile + ")\"",
-		"printf '__ASSH_STDERR_LINES__=0\\n'",
-	}, " && ")
 }

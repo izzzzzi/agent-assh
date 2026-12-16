@@ -94,7 +94,7 @@ func TestOpenRemoteCommandUsesValidatedSIDAndQuotedValues(t *testing.T) {
 
 	for _, want := range []string{
 		`mkdir -p ~/.assh/sessions`,
-		`mkdir -p ~/.assh/sessions/abcdef12`,
+		`mkdir ~/.assh/sessions/abcdef12`,
 		`printf %s '{"sid":"abcdef12","label":"don'"'"'t/use"}' > ~/.assh/sessions/abcdef12/meta.json`,
 		"tmux new-session -d -s 'assh_abcdef12'",
 	} {
@@ -148,8 +148,8 @@ func TestExecRemoteCommandWritesSeqFiles(t *testing.T) {
 		"~/.assh/sessions/abcdef12/3.out",
 		"~/.assh/sessions/abcdef12/3.err",
 		"~/.assh/sessions/abcdef12/3.rc",
-		"{ echo a; echo b; } > ~/.assh/sessions/abcdef12/3.out 2> ~/.assh/sessions/abcdef12/3.err",
-		"exit() { return",
+		"echo a; echo b",
+		". ~/.assh/sessions/abcdef12/3.sh > ~/.assh/sessions/abcdef12/3.out 2> ~/.assh/sessions/abcdef12/3.err",
 		"command -v tmux",
 		"tmux has-session",
 		"tmux send-keys",
@@ -263,16 +263,16 @@ func TestCloseRemoteCommandChecksMarker(t *testing.T) {
 			t.Fatalf("CloseRemoteCommand() = %q, want to contain %q", got, want)
 		}
 	}
-	if strings.Contains(got, "kill-session -t 'assh_abcdef12' 2>/dev/null || true") {
+	if strings.Contains(got, "kill-session -t '=assh_abcdef12' 2>/dev/null || true") {
 		t.Fatalf("CloseRemoteCommand() suppresses kill-session failure: %q", got)
 	}
-	if !strings.Contains(got, "tmux kill-session -t 'assh_abcdef12' || exit $?") {
+	if !strings.Contains(got, "tmux kill-session -t '=assh_abcdef12' || exit $?") {
 		t.Fatalf("CloseRemoteCommand() does not propagate kill-session failure: %q", got)
 	}
 }
 
 func TestGCRemoteCommandValidatesMetadataBeforeDelete(t *testing.T) {
-	cmd, err := GCRemoteCommand("abcdef12", "assh_abcdef12")
+	cmd, err := GCRemoteCommand("abcdef12", "assh_abcdef12", time.Hour)
 	if err != nil {
 		t.Fatalf("GCRemoteCommand() error = %v", err)
 	}
@@ -282,7 +282,7 @@ func TestGCRemoteCommandValidatesMetadataBeforeDelete(t *testing.T) {
 		"created_by",
 		"sid",
 		"tmux_name",
-		"tmux kill-session -t 'assh_abcdef12'",
+		"tmux kill-session -t '=assh_abcdef12'",
 		"rm -rf ~/.assh/sessions/abcdef12",
 	} {
 		if !strings.Contains(cmd, want) {

@@ -114,9 +114,9 @@ func TestAuditSavingsBypassesLastGuard(t *testing.T) {
 func TestAuditSavingsCountsEachReadOnce(t *testing.T) {
 	t.Setenv("ASSH_STATE_DIR", t.TempDir())
 	writeAudit("session_read", "abcdef12", "h", "root", "tail", 0, 3, 0)
-	writeAuditSavings("session_read", "abcdef12", 10, 3)
-	writeAuditSavings("session_read", "abcdef12", 0, 2)
-	writeAuditSavings("read", "", 0, 0) // a read of empty output still counts
+	writeAuditSavings("session_read", "abcdef12", "h", 10, 3)
+	writeAuditSavings("session_read", "abcdef12", "h", 0, 2)
+	writeAuditSavings("read", "", "h", 0, 0) // a read of empty output still counts
 
 	got := runCmdJSON(t, []string{"audit", "--savings"})
 	if got["reads"] != float64(3) {

@@ -14,6 +14,7 @@ import (
 func newFleetExecCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "fleet",
+		Args:          requireKnownCommand,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -33,7 +34,8 @@ func newFleetExecRunCommand() *cobra.Command {
 	var user string
 
 	cmd := &cobra.Command{
-		Use:           "exec -- command...",
+		Use:           "exec [flags] -- 'command'",
+		Short:         "Run a command across hosts",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -118,7 +120,11 @@ func runFleetExec(parentContext context.Context, hosts []string, baseOpts sshOpt
 			ctx, cancel := context.WithTimeout(parentCtx, time.Duration(timeout)*time.Second)
 			defer cancel()
 
-			result := runSSH(ctx, opts.command(), command)
+			ssh := opts.command()
+			var out, errOut redact.Tail
+			ssh.Stdout, ssh.Stderr = &out, &errOut
+			result := runSSH(ctx, ssh, command)
+			result.Stdout, result.Stderr = out.Bytes(), errOut.Bytes()
 
 			stdout, outRes := redact.Bytes(result.Stdout)
 			stderr, errRes := redact.Bytes(result.Stderr)
@@ -131,10 +137,10 @@ func runFleetExec(parentContext context.Context, hosts []string, baseOpts sshOpt
 				"stdout":    stdoutText,
 				"stderr":    stderrText,
 			}
-			if outRes.Count+errRes.Count > 0 {
+			if outRes.Count+errRes.Count > 0 || out.Masked || errOut.Masked {
 				entry["redacted"] = true
 			}
-			if outCut || errCut {
+			if outCut || errCut || out.Truncated || errOut.Truncated {
 				entry["truncated"] = true
 			}
 			if result.Err != nil {

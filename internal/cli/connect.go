@@ -44,19 +44,11 @@ func newConnectCommand() *cobra.Command {
 		Short:         "Bootstrap SSH access and open an agent tmux session",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		Example: "  export TARGET_PASS='...'\n" +
-			"  assh connect -H 10.0.0.1 -u root -E TARGET_PASS -n deploy\n" +
-			"  unset TARGET_PASS\n\n" +
-			"  assh connect -H 10.0.0.1 -u root -i ~/.ssh/id_agent_ed25519 -n deploy\n\n" +
-			"  # repeat work on the same host: hand back the live session instead of\n" +
-			"  # opening a second one (falls back to a fresh session if none is alive)\n" +
-			"  assh connect -H 10.0.0.1 -u root -i ~/.ssh/id_agent_ed25519 --reuse",
-		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) > 0 {
-				return writeInvalidArgs(cmd, "unexpected positional arguments", "")
-			}
-			return nil
-		},
+		Example: "  assh connect -H HOST -u USER -i KEY -n TASK --reuse\n" +
+			"  assh connect --ssh-config ALIAS -n TASK --reuse\n" +
+			"  assh connect -H HOST -u USER -E TARGET_PASS -n TASK --reuse\n" +
+			"  unset TARGET_PASS",
+		Args: noPositionalArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if sshConfigAlias != "" && ssh.Host == "" {
 				if entry, ok := resolveSSHConfig(sshConfigAlias); ok {
@@ -84,7 +76,7 @@ func newConnectCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&req.SkipGC, "no-gc", false, "skip bootstrap cleanup")
 	cmd.Flags().BoolVar(&req.SkipTmuxInstall, "no-install-tmux", false, "do not install tmux if missing")
 	cmd.Flags().BoolVar(&req.Reuse, "reuse", false,
-		"reuse a live session for the same host/user instead of opening a new one")
+		"reuse a live session matching owner, task name, connection settings and profile")
 	cmd.Flags().StringVar(&profile, "profile", "", "command profile (readonly, ops, admin)")
 	return cmd
 }
@@ -156,6 +148,7 @@ func runConnect(cmd *cobra.Command, req bootstrap.Request) error {
 
 func runConnectWithService(cmd *cobra.Command, req bootstrap.Request, service bootstrap.Service) error {
 	req.StateDir = stateBaseDir()
+	req.ClientID = clientID()
 	if req.Identity == "" {
 		req.Identity = filepath.Join(homeDir(), ".ssh", "id_agent_ed25519")
 	}
@@ -172,7 +165,17 @@ func runConnectWithService(cmd *cobra.Command, req bootstrap.Request, service bo
 		return writeError(cmd, "internal_error", err.Error(), "")
 	}
 
-	writeAudit("connect", "", req.Host, req.User, "connect", 0, 0, 0)
+	action := "connect"
+	if result.Reused {
+		action = "connect_reuse"
+	}
+	writeAudit(action, result.SID, req.Host, req.User, action, 0, 0, 0)
+	for _, failure := range result.GCErrors {
+		writeAudit("session_gc_failed", failure.SID, req.Host, req.User, "gc", 1, 0, 0)
+	}
+	for _, sid := range result.GCDeleted {
+		writeAudit("session_gc", sid, req.Host, req.User, "gc", 0, 0, 0)
+	}
 	return writeJSON(cmd, result)
 }
 

@@ -2,7 +2,8 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 func newSessionCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "session",
+		Args:          requireKnownCommand,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -34,6 +36,7 @@ func newSessionCommand() *cobra.Command {
 		newSessionReadCommand(),
 		newSessionCloseCommand(),
 		newSessionListCommand(),
+		newSessionDiscoverCommand(),
 		newSessionExportCommand(),
 		newSessionGCCommand(),
 		newSessionProcessListCommand(),
@@ -52,6 +55,7 @@ func newSessionOpenCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "open",
+		Short:         "Open a persistent shell with existing credentials",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args: func(cmd *cobra.Command, args []string) error {
@@ -76,22 +80,20 @@ func runSessionOpen(cmd *cobra.Command, ssh sshOptions, label string, installTmu
 	if err := ssh.validate(true); err != nil {
 		return writeInvalidArgs(cmd, err.Error(), "")
 	}
-	if ttl <= 0 {
-		return writeInvalidArgs(cmd, "ttl must be greater than 0", "")
+	if ttl < time.Second {
+		return writeInvalidArgs(cmd, "ttl must be at least one second", "")
 	}
 
 	sid, err := ids.New()
 	if err != nil {
 		return writeError(cmd, "internal_error", err.Error(), "")
 	}
-	metadata := session.NewMetadata(sid, label, ttl, "")
-	metaJSON, err := json.Marshal(metadata)
+	metadata := session.NewMetadata(sid, label, ttl, clientID())
+	entry := session.RegistryEntry{Host: ssh.Host, User: ssh.User, Port: ssh.Port, Identity: ssh.Identity,
+		Jump: ssh.Jump, HostKeyPolicy: ssh.HostKeyPolicy, ForcePTY: ssh.ForcePTY}
+	remoteCommand, err := session.PrepareOpen(stateBaseDir(), metadata, &entry)
 	if err != nil {
 		return writeError(cmd, "internal_error", err.Error(), "")
-	}
-	remoteCommand, err := session.OpenRemoteCommand(string(metaJSON), metadata.TmuxName)
-	if err != nil {
-		return writeInvalidArgs(cmd, err.Error(), "")
 	}
 	if installTmux {
 		remoteCommand = "command -v tmux >/dev/null 2>&1 || " + session.InstallTmuxRemoteCommand() + "; " + remoteCommand
@@ -101,11 +103,18 @@ func runSessionOpen(cmd *cobra.Command, ssh sshOptions, label string, installTmu
 	defer cancel()
 	result := runSSH(ctx, ssh.command(), remoteCommand)
 	if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
-		return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
+		if code == "tmux_missing" || code == "tmux_install_failed" || code == "auth_failed" || code == "host_key_failed" {
+			if err := session.DeleteRegistry(stateBaseDir(), sid); err != nil {
+				return writeError(cmd, "internal_error", err.Error(), session.RecoveryHint(sid))
+			}
+			return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
+		}
+		return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), session.RecoveryHint(sid))
 	}
 
-	if err := saveSessionOpenRegistry(sid, label, ssh, metadata); err != nil {
-		return writeError(cmd, "internal_error", err.Error(), "")
+	entry.Opening = false
+	if err := session.SaveRegistry(stateBaseDir(), entry); err != nil {
+		return writeError(cmd, "internal_error", err.Error(), session.RecoveryHint(sid))
 	}
 	writeAudit("session_open", sid, ssh.Host, ssh.User, remoteCommand, result.ExitCode,
 		countLines(result.Stdout), countLines(result.Stderr))
@@ -121,31 +130,16 @@ func runSessionOpen(cmd *cobra.Command, ssh sshOptions, label string, installTmu
 	})
 }
 
-// saveSessionOpenRegistry persists the session entry derived from ssh options
-// and the freshly created metadata.
-func saveSessionOpenRegistry(sid, label string, ssh sshOptions, metadata session.Metadata) error {
-	entry := session.RegistryEntry{
-		SID:           sid,
-		Label:         label,
-		Host:          ssh.Host,
-		User:          ssh.User,
-		Port:          ssh.Port,
-		Identity:      ssh.Identity,
-		Jump:          ssh.Jump,
-		HostKeyPolicy: ssh.HostKeyPolicy,
-		ForcePTY:      ssh.ForcePTY,
-		TmuxName:      metadata.TmuxName,
-		CreatedAt:     metadata.CreatedAt,
-		TTLSeconds:    metadata.TTLSeconds,
-	}
-	return session.SaveRegistry(stateBaseDir(), entry)
+func clientID() string {
+	return firstNonEmpty(os.Getenv("ASSH_CLIENT_ID"), os.Getenv("CODEX_THREAD_ID"))
 }
 
 func newSessionCloseCommand() *cobra.Command {
 	var sid string
 	ssh := defaultSSHOptions()
 	cmd := &cobra.Command{
-		Use:           "close",
+		Use:           "close -s SID",
+		Short:         "Close a session and remove its remote files",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args: func(cmd *cobra.Command, args []string) error {
@@ -159,6 +153,9 @@ func newSessionCloseCommand() *cobra.Command {
 				return writeInvalidArgs(cmd, "--sid is required", "")
 			}
 			entry, err := session.LoadRegistry(stateBaseDir(), sid)
+			if errors.Is(err, os.ErrNotExist) {
+				return writeJSON(cmd, response.OK{"ok": true, "sid": sid, "status": "not_registered", "closed": false})
+			}
 			if err != nil {
 				return writeError(cmd, "session_not_found", err.Error(), "")
 			}
@@ -168,16 +165,17 @@ func newSessionCloseCommand() *cobra.Command {
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), 300*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 300), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh, 300), remoteCommand)
 			if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
+				writeAudit("session_close_failed", sid, entry.Host, entry.User, remoteCommand, result.ExitCode, 0, 0)
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}
-			if err := session.DeleteRegistry(stateBaseDir(), sid); err != nil {
+			if err := session.ArchiveRegistry(stateBaseDir(), sid); err != nil {
 				return writeError(cmd, "internal_error", err.Error(), "")
 			}
 			writeAudit("session_close", entry.SID, entry.Host, entry.User, remoteCommand,
 				result.ExitCode, countLines(result.Stdout), countLines(result.Stderr))
-			return writeJSON(cmd, response.OK{"ok": true, "sid": sid, "session": entry.Label})
+			return writeJSON(cmd, response.OK{"ok": true, "sid": sid, "session": entry.Label, "closed": true})
 		},
 	}
 	cmd.Flags().StringVarP(&sid, "sid", "s", "", "session id")
@@ -189,8 +187,10 @@ func newSessionGCCommand() *cobra.Command {
 	var execute bool
 	var host string
 	var olderThan time.Duration
+	var sid string
 	cmd := &cobra.Command{
 		Use:           "gc",
+		Short:         "Clean up stale sessions",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args: func(cmd *cobra.Command, args []string) error {
@@ -200,6 +200,12 @@ func newSessionGCCommand() *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if sid != "" && !remote.SafeSID(sid) {
+				return writeInvalidArgs(cmd, "invalid --sid", "")
+			}
+			if cmd.Flags().Changed("older-than") && olderThan < time.Second {
+				return writeInvalidArgs(cmd, "--older-than must be at least one second", "")
+			}
 			entries, err := session.ListRegistry(stateBaseDir())
 			if err != nil {
 				return writeError(cmd, "internal_error", err.Error(), "")
@@ -209,35 +215,33 @@ func newSessionGCCommand() *cobra.Command {
 			cleanupErrors := make([]map[string]string, 0)
 			now := time.Now().UTC()
 			for _, entry := range entries {
-				if host != "" && entry.Host != host {
+				if !gcCandidate(entry, sid, host, olderThan, now) {
 					continue
 				}
-				if olderThan > 0 && entry.CreatedAt.After(now.Add(-olderThan)) {
-					continue
-				}
-				if olderThan == 0 && !(session.Metadata{CreatedAt: entry.CreatedAt, TTLSeconds: entry.TTLSeconds}).Expired(now) {
-					continue
-				}
-
 				candidates = append(candidates, entry.SID)
 				if !execute {
 					continue
 				}
 
-				remoteCommand, err := session.GCRemoteCommand(entry.SID, entry.TmuxName)
+				idle := olderThan
+				if idle == 0 {
+					idle = time.Duration(entry.TTLSeconds) * time.Second
+				}
+				remoteCommand, err := session.GCRemoteCommand(entry.SID, entry.TmuxName, idle)
 				if err != nil {
 					cleanupErrors = append(cleanupErrors, map[string]string{"sid": entry.SID, "error": err.Error()})
 					continue
 				}
 				ctx, cancel := context.WithTimeout(cmd.Context(), 300*time.Second)
-				result := runSSH(ctx, sessionSSHFromEntry(entry, "", 300), remoteCommand)
+				result := runSSH(ctx, sessionSSHFromEntry(entry, sshOptions{Batch: true}, 300), remoteCommand)
 				code := lifecycleResultErrorCode(ctx.Err(), result)
 				cancel()
 				if code != "" {
+					writeAudit("session_gc_failed", entry.SID, entry.Host, entry.User, remoteCommand, result.ExitCode, 0, 0)
 					cleanupErrors = append(cleanupErrors, map[string]string{"sid": entry.SID, "error": code})
 					continue
 				}
-				if err := session.DeleteRegistry(stateBaseDir(), entry.SID); err != nil {
+				if err := session.ArchiveRegistry(stateBaseDir(), entry.SID); err != nil {
 					cleanupErrors = append(cleanupErrors, map[string]string{"sid": entry.SID, "error": err.Error()})
 					continue
 				}
@@ -254,33 +258,19 @@ func newSessionGCCommand() *cobra.Command {
 			})
 		},
 	}
+	cmd.Flags().StringVarP(&sid, "sid", "s", "", "restrict cleanup to one registered session")
 	cmd.Flags().BoolVar(&execute, "execute", false, "delete remote sessions and local registry entries")
 	cmd.Flags().StringVar(&host, "host", "", "filter by host")
 	cmd.Flags().DurationVar(&olderThan, "older-than", 0, "include sessions older than duration")
 	return cmd
 }
 
-func sessionSSH(host, user string, port int, identity string, jump string, timeout int, policy string,
-	forcePTY bool) transport.SSHCommand {
-	return transport.SSHCommand{
-		Host:          host,
-		User:          user,
-		Port:          port,
-		Identity:      identity,
-		Jump:          jump,
-		TimeoutSecond: timeout,
-		HostKeyPolicy: policy,
-		ForcePTY:      forcePTY,
-	}
-}
-
-// sessionSSHFromEntry builds the SSH command for a registered session. The
-// explicit --jump flag wins over the jump host stored at connect time; all
-// other connection parameters (port, identity, host key policy, ForcePTY)
-// always come from the registry entry.
-func sessionSSHFromEntry(entry session.RegistryEntry, jumpOverride string, timeout int) transport.SSHCommand {
-	return sessionSSH(entry.Host, entry.User, entry.Port, entry.Identity,
-		firstNonEmpty(jumpOverride, entry.Jump), timeout, entry.HostKeyPolicy, entry.ForcePTY)
+func sessionSSHFromEntry(entry session.RegistryEntry, override sshOptions, timeout int) transport.SSHCommand {
+	opts := sshOptionsFromEntry(entry)
+	opts.Jump = firstNonEmpty(override.Jump, entry.Jump)
+	opts.Batch = override.Batch
+	opts.TimeoutSecond = timeout
+	return opts.command()
 }
 
 func firstNonEmpty(values ...string) string {
@@ -366,4 +356,14 @@ func outputNotFoundHint(entry session.RegistryEntry, seq int) string {
 		" has no stored output (numbers are consumed even when a command fails, so gaps are normal); " +
 		"run `assh session list` to read the current seq for " + sid +
 		", then `assh session read -s " + sid + " --seq N --limit 50`"
+}
+
+func gcCandidate(e session.RegistryEntry, sid, host string, olderThan time.Duration, now time.Time) bool {
+	if sid != "" && sid != e.SID || host != "" && host != e.Host {
+		return false
+	}
+	if olderThan == 0 {
+		return e.Expired(now)
+	}
+	return !e.IdleSince().After(now.Add(-olderThan))
 }

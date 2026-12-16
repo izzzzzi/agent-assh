@@ -125,8 +125,8 @@ func TestSessionExecConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	t.Setenv("ASSH_STATE_DIR", t.TempDir())
 	entry := session.RegistryEntry{
 		SID:           "abcdef12",
-		Label:         "likeboom",
-		Host:          "80.74.27.102",
+		Label:         "demo",
+		Host:          "192.0.2.10",
 		User:          "root",
 		Port:          22,
 		HostKeyPolicy: "accept-new",
@@ -139,7 +139,7 @@ func TestSessionExecConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	}
 	oldRunSSH := runSSH
 	runSSH = func(ctx context.Context, args []string, remoteCommand string) transport.Result {
-		return transport.Result{ExitCode: 255, Stderr: []byte("Connection closed by 80.74.27.102 port 22")}
+		return transport.Result{ExitCode: 255, Stderr: []byte("Connection closed by 192.0.2.10 port 22")}
 	}
 	defer func() { runSSH = oldRunSSH }()
 
@@ -149,7 +149,7 @@ func TestSessionExecConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 		t.Fatalf("unexpected response: %#v", got)
 	}
 	hint, _ := got["hint"].(string)
-	for _, want := range []string{"assh connect", "-i KEY", "-E PASSWORD_ENV", "--ssh-config ALIAS", "80.74.27.102", "root"} {
+	for _, want := range []string{"assh connect", "-i KEY", "-E PASSWORD_ENV", "--ssh-config ALIAS", "192.0.2.10", "root"} {
 		if !strings.Contains(hint, want) {
 			t.Fatalf("hint %q missing %q", hint, want)
 		}
@@ -265,8 +265,8 @@ func TestSessionExecRemoteSessionNotFoundReturnsSessionStale(t *testing.T) {
 	t.Setenv("ASSH_STATE_DIR", t.TempDir())
 	entry := session.RegistryEntry{
 		SID:           "abcdef12",
-		Label:         "likeboom",
-		Host:          "80.74.27.102",
+		Label:         "demo",
+		Host:          "192.0.2.10",
 		User:          "root",
 		Port:          22,
 		HostKeyPolicy: "accept-new",
@@ -360,8 +360,8 @@ func TestSessionReadConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	t.Setenv("ASSH_STATE_DIR", t.TempDir())
 	entry := session.RegistryEntry{
 		SID:           "abcdef12",
-		Label:         "likeboom",
-		Host:          "80.74.27.102",
+		Label:         "demo",
+		Host:          "192.0.2.10",
 		User:          "root",
 		Port:          22,
 		HostKeyPolicy: "accept-new",
@@ -374,7 +374,7 @@ func TestSessionReadConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	}
 	oldRunSSH := runSSH
 	runSSH = func(ctx context.Context, args []string, remoteCommand string) transport.Result {
-		return transport.Result{ExitCode: 255, Stderr: []byte("Connection closed by 80.74.27.102 port 22")}
+		return transport.Result{ExitCode: 255, Stderr: []byte("Connection closed by 192.0.2.10 port 22")}
 	}
 	defer func() { runSSH = oldRunSSH }()
 

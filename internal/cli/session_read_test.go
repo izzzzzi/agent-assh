@@ -78,8 +78,8 @@ func TestSessionReadConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	t.Setenv("ASSH_STATE_DIR", t.TempDir())
 	entry := session.RegistryEntry{
 		SID:           "abcdef12",
-		Label:         "likeboom",
-		Host:          "80.74.27.102",
+		Label:         "demo",
+		Host:          "192.0.2.10",
 		User:          "root",
 		Port:          22,
 		HostKeyPolicy: "accept-new",
@@ -93,7 +93,7 @@ func TestSessionReadConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	oldRunSSH := runSSH
 	t.Cleanup(func() { runSSH = oldRunSSH })
 	runSSH = func(ctx context.Context, command transport.SSHCommand, remoteCommand string) transport.Result {
-		return transport.Result{ExitCode: 255, Stderr: []byte("Connection closed by 80.74.27.102 port 22")}
+		return transport.Result{ExitCode: 255, Stderr: []byte("Connection closed by 192.0.2.10 port 22")}
 	}
 
 	got := executeSessionJSONError(t, []string{"session", "read", "-s", "abcdef12", "--seq", "1", "--limit", "50"})
@@ -103,7 +103,7 @@ func TestSessionReadConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	}
 	hint, _ := got["hint"].(string)
 	for _, want := range []string{"assh connect", "-i KEY", "-E PASSWORD_ENV",
-		"--ssh-config ALIAS", "80.74.27.102", "root"} {
+		"--ssh-config ALIAS", "192.0.2.10", "root"} {
 		if !strings.Contains(hint, want) {
 			t.Fatalf("hint %q missing %q", hint, want)
 		}
@@ -151,7 +151,7 @@ func TestSessionReadRawPrintsOnlyContent(t *testing.T) {
 }
 
 func TestSessionReadAllowsMarkerInUserContent(t *testing.T) {
-	content, total, notFound := parseSessionRead([]byte("__ASSH_NOT_FOUND__\n\n__ASSH_TOTAL_LINES__=1\n"))
+	content, total, _, notFound := parseSessionRead([]byte("__ASSH_NOT_FOUND__\n\n__ASSH_TOTAL_LINES__=1\n"))
 	if notFound {
 		t.Fatalf("parseSessionRead treated user content as missing output")
 	}
@@ -233,5 +233,15 @@ func TestSessionReadRawRemoteFailureReturnsJSONError(t *testing.T) {
 	}
 	if got["ok"] != false || got["error"] != "command_failed" {
 		t.Fatalf("unexpected response: %#v", got)
+	}
+}
+
+func TestSessionReadCompletion(t *testing.T) {
+	for suffix, want := range map[string]int{"": -1, ":": -1, ":0": 0, ":7": 7, ":999": -1} {
+		const data = "x\n__ASSH_TOTAL_LINES__=1:0\n"
+		content, total, rc, missing := parseSessionRead([]byte(data + "\n__ASSH_TOTAL_LINES__=2" + suffix + "\n"))
+		if content != data || total != 2 || rc != want || missing {
+			t.Fatalf("suffix %q: %q total=%d rc=%d missing=%v", suffix, content, total, rc, missing)
+		}
 	}
 }

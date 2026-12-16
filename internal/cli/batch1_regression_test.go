@@ -40,8 +40,11 @@ func captureSSHCommand(t *testing.T, fn func()) transport.SSHCommand {
 	oldRunSSH := runSSH
 	t.Cleanup(func() { runSSH = oldRunSSH })
 	var captured transport.SSHCommand
-	runSSH = func(_ context.Context, command transport.SSHCommand, _ string) transport.Result {
+	runSSH = func(_ context.Context, command transport.SSHCommand, remoteCmd string) transport.Result {
 		captured = command
+		if strings.Contains(remoteCmd, jobStateMarker) {
+			return transport.Result{Stdout: []byte(jobStateMarker + "running\n")}
+		}
 		return transport.Result{ExitCode: 0, Stdout: []byte("{\"ok\":true}\n")}
 	}
 	fn()

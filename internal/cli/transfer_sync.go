@@ -25,6 +25,7 @@ func newTransferSyncCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "sync",
+		Short:         "Synchronize a directory using push or pull",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,

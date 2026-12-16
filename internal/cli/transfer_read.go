@@ -27,7 +27,8 @@ func newTransferReadCommand() *cobra.Command {
 	var noRedact bool
 	var sid string
 	cmd := &cobra.Command{
-		Use:           "read",
+		Use:           "read --path FILE",
+		Short:         "Save a remote file for paginated read",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -119,7 +120,7 @@ func finishTransferRead(
 	}
 
 	store := state.NewOutputStore(filepath.Join(stateBaseDir(), "outputs"))
-	if err := store.Write(outputID, []byte(content), nil); err != nil {
+	if err := store.WriteForHost(outputID, []byte(content), nil, ssh.Host); err != nil {
 		return writeError(cmd, "internal_error", err.Error(), "")
 	}
 	lines := countLines([]byte(content))

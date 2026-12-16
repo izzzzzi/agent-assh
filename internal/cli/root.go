@@ -14,13 +14,7 @@ func NewRootCommand() *cobra.Command {
 		Short:         "SSH workflow helper for LLM agents",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) > 0 {
-				return writeInvalidArgs(cmd, "unknown command "+args[0],
-					unknownCommandHint(cmd.Root(), args[0]))
-			}
-			return nil
-		},
+		Args:          requireKnownCommand,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return writeInvalidArgs(cmd, "command required", "run assh --help")
 		},
@@ -34,6 +28,9 @@ func NewRootCommand() *cobra.Command {
 		"emit JSON output (deprecated; JSON is always emitted for operational commands)")
 	_ = cmd.PersistentFlags().MarkHidden("json")
 	cmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		if cmd.HasSubCommands() && cmd.Flags().NArg() > 0 {
+			return requireKnownCommand(cmd, cmd.Flags().Args())
+		}
 		return writeInvalidArgs(cmd, err.Error(), flagErrorHint(err))
 	})
 	cmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
@@ -74,48 +71,20 @@ func flagErrorHint(err error) string {
 			"`assh connect -H HOST -u USER -E PASS_ENV -n NAME`, then run the command " +
 			"against the session: `assh session exec -s SID -- \"cmd\"`"
 	}
-	return "run assh --help for the full list"
+	return ""
 }
 
-// unknownCommandHint suggests the closest command name for a typo. Cobra's own
-// suggestion machinery is bypassed because this CLI renders errors as JSON.
-func unknownCommandHint(root *cobra.Command, name string) string {
-	best, bestDistance := "", 0
-	for _, child := range root.Commands() {
-		for _, candidate := range append([]string{child.Name()}, child.Aliases...) {
-			if distance := levenshtein(name, candidate); best == "" || distance < bestDistance {
-				best, bestDistance = candidate, distance
-			}
-		}
+func requireKnownCommand(cmd *cobra.Command, args []string) error {
+	if len(args) == 0 {
+		return nil
 	}
-	// Only suggest a near miss: a distant name would point somewhere arbitrary.
-	if best != "" && bestDistance <= 2 {
-		return "did you mean `assh " + best + "`? run assh --help for the full list"
+	hint := "run " + cmd.CommandPath() + " --help"
+	if !cmd.HasParent() && (args[0] == "exec-async" || args[0] == "job-status" || args[0] == "job-cancel") {
+		hint = "run assh session " + args[0] + " --help"
+	} else if matches := cmd.SuggestionsFor(args[0]); len(matches) > 0 {
+		hint = "did you mean `" + cmd.CommandPath() + " " + matches[0] + "`? " + hint
 	}
-	return "run assh --help for the full list"
-}
-
-// levenshtein returns the edit distance between two command names. It is used
-// only for "did you mean" suggestions, so the plain O(len(a)*len(b)) table is
-// far more than fast enough and keeps the implementation obvious.
-func levenshtein(a, b string) int {
-	previous := make([]int, len(b)+1)
-	current := make([]int, len(b)+1)
-	for j := range previous {
-		previous[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		current[0] = i
-		for j := 1; j <= len(b); j++ {
-			substitution := previous[j-1]
-			if a[i-1] != b[j-1] {
-				substitution++
-			}
-			current[j] = min(previous[j]+1, current[j-1]+1, substitution)
-		}
-		previous, current = current, previous
-	}
-	return previous[len(b)]
+	return writeInvalidArgs(cmd, "unknown command "+args[0], hint)
 }
 
 func Execute() error {
@@ -130,12 +99,10 @@ func noPositionalArgs(cmd *cobra.Command, args []string) error {
 }
 
 func writeInvalidArgs(cmd *cobra.Command, message, hint string) error {
-	body, marshalErr := response.MarshalError("invalid_args", message, hint)
-	if marshalErr != nil {
-		return marshalErr
+	if hint == "" {
+		hint = "run " + cmd.CommandPath() + " --help"
 	}
-	_, _ = cmd.ErrOrStderr().Write(body)
-	return errors.New(message)
+	return writeError(cmd, "invalid_args", message, hint)
 }
 
 func writeJSON(cmd *cobra.Command, v any) error {
@@ -154,6 +121,7 @@ func writeCommandHelp(cmd *cobra.Command, args []string) {
 }
 
 func setCommandHelp(cmd *cobra.Command) {
+	cmd.SuggestionsMinimumDistance = 2
 	for _, child := range cmd.Commands() {
 		child.SetHelpFunc(writeCommandHelp)
 		setCommandHelp(child)
@@ -161,10 +129,14 @@ func setCommandHelp(cmd *cobra.Command) {
 }
 
 func writeError(cmd *cobra.Command, code, message, hint string) error {
-	body, marshalErr := response.MarshalError(code, message, hint)
+	return writeFailure(cmd, response.Error{Error: code, Message: message, Hint: hint})
+}
+
+func writeFailure(cmd *cobra.Command, failure response.Error) error {
+	body, marshalErr := response.Marshal(failure)
 	if marshalErr != nil {
 		return marshalErr
 	}
 	_, _ = cmd.ErrOrStderr().Write(body)
-	return errors.New(message)
+	return errors.New(failure.Message)
 }

@@ -7,270 +7,191 @@
 
 Language: English | [Русский](README.md)
 
-SSH workflow helper for LLM agents.
+`assh` lets AI agents run commands over SSH and read just the output lines they need. An agent checks the exit code in JSON, then retrieves the result by ID.
 
-`assh` bootstraps SSH access, opens a persistent remote `tmux` session, and keeps large SSH output out of the agent context. Commands return compact JSON metadata first; agents read only the lines they need.
+## Quick start
 
-<p align="center">
-  <img src="docs/assh-architecture.png" alt="assh architecture" width="800">
-</p>
-
-## Quick Start
+Use Node.js 18+, the system OpenSSH client and an authorized test host with working key authentication. Replace `HOST`, `USER` and `KEY` with the host, a regular account and the path to its existing private key. Specify the user explicitly because the CLI defaults to `root`.
 
 ```bash
 npm i -g agent-assh
-
-# key login
-assh connect -H 203.0.113.10 -u root -i ~/.ssh/id_ed25519 -n deploy
-
-# or first contact with a password: assh installs its own key, later logins use it
-export TARGET_PASS="..."
-assh connect -H 203.0.113.10 -u root -E TARGET_PASS -n deploy
-unset TARGET_PASS
+assh version
+assh exec --batch -H HOST -u USER -i KEY -- 'pwd'
 ```
 
-If key login already works, `assh connect` does not read `TARGET_PASS`.
+If npm reports a blocked `postinstall` and `assh version` prints `assh binary not found`, verify the package source. With npm 12.2.3 we restored the binary by allowing just this package with `npm i -g agent-assh --allow-scripts=agent-assh`. Verify the version again before connecting.
 
-If you have a provider server-info block, save it to a local file (mode `0600`) and let `assh` parse it:
+Check for `ok:true` and `exit_code:0` in the `exec` response. Replace `OUTPUT_ID` with its `output_id`. Expect the absolute remote working directory in `content`. If reading fails, check the ID and retry only the read. One-off commands open no `tmux` session.
 
 ```bash
-assh connect-info --file server.txt -n deploy
+assh read --id OUTPUT_ID
 ```
 
-For repeated work on the same host, `--reuse` returns a live session with the same host, user, key and profile instead of opening another one. If there is none, it bootstraps normally:
+**Versions.** npm installs the published release. The quick start and `session open` example were tested on v1.4.0 and a source build. Changes for v1.5.0 are marked below. Check flags with `assh session --help` and `assh session exec --help`.
+
+<details>
+<summary>Platforms, manual installation and source builds</summary>
+
+| Platform | x64 | arm64 |
+| --- | --- | --- |
+| macOS | ✓ | ✓ |
+| Linux | ✓ | ✓ |
+| Windows | ✓ | — |
+
+The installer downloads the native CLI from [GitHub Releases](https://github.com/izzzzzi/agent-assh/releases) and checks SHA-256 against `checksums.txt`. For manual installation, verify the archive the same way, extract `assh` or `assh.exe` to a directory on `PATH` and run `assh version`. Both files come from the same release, so the check detects download corruption but cannot authenticate the release.
+
+Build from the repository root with Go 1.22 or later. Substitute `./assh-dev` for `assh` below. Add `.exe` on Windows. Without release metadata, `version` reads `dev`.
 
 ```bash
-assh connect -H HOST -u USER -i KEY -n deploy --reuse
+go build -o assh-dev ./cmd/assh
+./assh-dev version
 ```
 
-`connect` returns a session id and `next_commands`:
+</details>
 
-```json
-{
-  "ok": true,
-  "host": "203.0.113.10",
-  "user": "root",
-  "identity": "/home/me/.ssh/id_ed25519",
-  "key_deployed": false,
-  "key_verified": true,
-  "tmux_installed": true,
-  "sid": "f7a2b3c4",
-  "session": "deploy",
-  "tmux_name": "assh_f7a2b3c4",
-  "next_commands": {
-    "exec": "assh session exec -s f7a2b3c4 -- pwd",
-    "read": "assh session read -s f7a2b3c4 --seq 1 --limit 50",
-    "list": "assh session list",
-    "close": "assh session close -s f7a2b3c4"
-  }
-}
-```
+## CLI performance in 1.4.1-dev.20261216
 
-Continue through the session API:
+Reading 50 lines from the middle of a 32 MiB file took **57.4% less time** and used **91.4% less peak memory**. `assh read` now streams the file to count lines and keeps only the requested page in memory.
+
+| Metric | v1.4.0 | 1.4.1-dev.20261216 | Reduction |
+| --- | ---: | ---: | ---: |
+| `read` time, 1 MiB file | 21.94 ms | 20.15 ms | 8.2% |
+| `read` time, 32 MiB file | 98.40 ms | 41.93 ms | 57.4% |
+| Peak memory (RSS), 1 MiB | 8.41 MiB | 6.24 MiB | 25.8% |
+| Peak memory (RSS), 32 MiB | 71.29 MiB | 6.11 MiB | 91.4% |
+| `assh prompt` size | 4,603 B | 3,522 B | 23.5% |
+| `assh --help` size | 6,426 B | 5,603 B | 12.8% |
+
+These measurements cover the development snapshot before v1.5.0. They measure local reads of identical pages and CLI output size.
+
+<details>
+<summary>Benchmark method</summary>
+
+We compared native builds of tag `v1.4.0` and the local development snapshot on macOS x86-64 (Intel Core i7-8850H) with Go 1.26.2 and `GOMAXPROCS=2`. Each local fixture at `$ASSH_STATE_DIR/outputs/abcdef12` contained numbered 64-byte lines including LF. We ran `assh read --id abcdef12 --offset N --limit 50` with `N=8192` and `N=262144` respectively, verifying the page contents and total line count in both versions.
+
+After two warm-up runs per version, we alternated the execution order. The table shows median wall time including process startup over 20 runs and median peak RSS from 7 separate runs using `/usr/bin/time -l`. Prompt and help sizes count stdout bytes. Reductions use unrounded values. Results vary with machine and load. This benchmark excludes network latency and remote command execution.
+
+</details>
+
+## Connect an agent
+
+The CLI runs commands. The [skill](skills/assh/SKILL.md) tells the agent which command to choose and how to verify the result. Copy the entire `skills/assh` directory including `references/` from the matching repository version. The v1.4.0 npm package includes `AGENT_INSTRUCTIONS.md` and `SYSTEM_PROMPT_snippet.md` but omits the skill directory. A global v1.5.0 installation includes it at `$(npm root -g)/agent-assh/skills/assh`.
+
+- Codex — `~/.codex/skills/assh/SKILL.md`
+- Claude Code — `~/.claude/skills/assh/SKILL.md`
+
+In a new chat, check that the agent sees the skill and can run `assh version`. For clients without skill support, supply the [short instructions](SYSTEM_PROMPT_snippet.md) or the output of `assh prompt`.
+
+> Use assh on the approved test server. Run pwd and report the directory and exit code. If you open a session, close it and verify cleanup.
+
+## Choosing a command
+
+These are alternatives. Commands using `-s SID` require an open session. In v1.5.0 `transfer` can use connection settings from the registry. Explicit flags take precedence. Transfers do not inherit the session shell’s working directory.
+
+| Task | Example | What to check |
+| --- | --- | --- |
+| Run once | `assh exec --batch -H HOST -u USER -i KEY -- 'pwd'` | `exit_code` and `output_id` |
+| Use the shared shell | `assh session exec -s SID -- 'pwd'` | `rc` and `seq` |
+| Read a text file (v1.5.0) | `assh transfer read -s SID --path FILE` | Pass `output_id` to `assh read` |
+| Find remote sessions (v1.5.0) | `assh session discover -s SID` | `sessions` and `registered` |
+| Preview cleanup (v1.5.0) | `assh session gc -s SID --older-than 24h` | `dry_run:true` and `candidates` |
+| Check multiple hosts | `assh fleet exec -H HOST1 -H HOST2 -u USER -i KEY -- 'pwd'` | `failed` and per-host `results` |
+
+## Working in a session
+
+The test host needs an existing `tmux` installation. This creates a shell and a remote `~/.assh/sessions/SID` directory. The example requires no key deployment or package installation.
 
 ```bash
-assh session exec -s f7a2b3c4 -- "pwd"
-# {"ok":true,"rc":0,"seq":1,"stdout_lines":1,"stderr_lines":0,...}
-assh session read -s f7a2b3c4 --seq 1 --limit 50
+assh session open --batch -H HOST -u USER -i KEY -n docs
 ```
 
-`exec` addresses a host: pass it `-H`, `-u` and the `identity` from the connect response as `-i`. `transfer` accepts either the same `-H` form or `-s SID`, which reuses the session's host/user/port/key/jump (an explicitly passed flag overrides the session value; the session shell is not shared — every transfer opens its own connection).
-
-For scripts delivered through heredoc/stdin, use the explicit bounded mode (up to 4 MiB):
+Replace `SID` with the returned `sid`. Run commands one at a time. Changes from `cd` and `export` persist. Put flags before `--` and pass a single-quoted command string.
 
 ```bash
-cat script.sh | assh session exec -s f7a2b3c4 --stdin -- "bash -s"
+assh session exec -s SID -- 'pwd'
 ```
 
-`session exec` waits 300 seconds by default (`-t SECONDS`). After a `timeout` the command is still running in the session, so do not retry it blindly: read its `seq` later. Start long or open-ended work as a job instead:
+Check for `rc:0`. Replace `SEQ` with the `seq` from this response. Failed attempts also consume numbers, so avoid guessing. Verify the path in `content`.
 
 ```bash
-assh session exec-async -s f7a2b3c4 -- "make build"
-assh session job-status -s f7a2b3c4 --job-id JOB_ID   # status, rc, last lines of output
-assh session job-cancel -s f7a2b3c4 --job-id JOB_ID
+assh session read -s SID --seq SEQ
 ```
 
-When the work is done, close the session: `assh session close -s f7a2b3c4`.
+Close the session you opened even if the read failed. Check that its `sid` disappears from `sessions`. If the connection fails, retry closure after recovery.
 
-`assh version --check` reports whether a newer release exists.
+```bash
+assh session close -s SID
+assh session list
+```
 
-## Installing the assh Skill into AI Agents
+## Background jobs and recovery
 
-The assh skill teaches AI coding agents to use assh for SSH work. It only carries
-instructions: the CLI itself is installed with `npm i -g agent-assh`, and the skill
-tells the agent to do that when `assh` is missing.
+In an open session, `session exec` waits 300 seconds by default (`-t SECONDS`). For unpredictable durations, start a background job. Try a short command to check the workflow.
 
-| Agent | Install |
+```bash
+assh session exec-async -s SID -- 'uname -s'
+```
+
+Replace `JOB_ID` with the returned `job_id`. For `status:completed`, check `rc` and `output`. While the status is `running`, repeat only the status check. Use `assh session job-cancel -s SID --job-id JOB_ID` only when cancellation is intended.
+
+```bash
+assh session job-status -s SID --job-id JOB_ID -n 50
+```
+
+**In v1.5.0**, after a `session exec` timeout or `command_status_unknown`, use the returned `sid` and `seq` with `session read`. A numeric `rc` confirms completion. Without it the outcome is unknown even when `has_more:false`. After a background launch timeout, check the returned `job_id`. Verify server state before retrying any command with side effects.
+
+## Access and session ownership
+
+Unlike `session open`, `assh connect -H HOST -u USER -n TASK` can create a local key pair (default `~/.ssh/id_agent_ed25519`) and install `tmux` remotely. Use `--no-install-tmux` to prevent installation. With `-E PASSWORD_ENV`, the CLI reads the named variable only after key login fails, deploys the public key and verifies access. Unset the variable after login.
+
+For a provider credentials block, use `assh connect-info --file FILE -n TASK`. Create the temporary file with mode `0600` and remove it even on failure. See [connection options](skills/assh/references/connect.md).
+
+### Session lifecycle in v1.5.0
+
+- `connect --reuse` checks owner, task label, host, user, port, key, jump host, host key policy, PTY and profile. Give each task a unique name (`-n TASK`). Set distinct `ASSH_CLIENT_ID` values for concurrent agents. The Codex thread ID is the default when available.
+- `session close` returns `closed:true` on confirmed closure. `closed:false` with `not_registered` means there is no local entry. `assh session discover -s SID` lists remote sessions through a registered SID.
+- The default idle TTL (`--ttl`) is 12 hours for reuse and manual `session gc`. Connection-time cleanup separately checks sessions of the same owner after 24 idle hours (`--gc-older-than`, disabled with `--no-gc`). No background timer runs.
+- Before closing, `assh session export -s SID --fetch` downloads numbered streams. Gaps or unfinished commands interrupt the download. Local export without `--fetch` remains available after closing. Local history persists until removed manually.
+
+## Output and troubleshooting
+
+The CLI normally writes JSON to stdout and exits with code 0. CLI errors produce exit code 1 and JSON with `ok:false` on stderr. A remote command can fail even with `ok:true`. For `fleet exec` check `failed` and each entry in `results`. The response includes up to the last 8 KiB per stream per host. `assh prompt`, subcommand help and `--raw` reads print text.
+
+Reads default to 50 lines of stdout. Add `--stream stderr` for diagnostics. When `has_more:true`, request the next page with `--offset 50 --limit 50`. A single line can be very long. `assh audit --savings` counts the entire output length on every read, so it cannot provide exact token savings.
+
+| Error or symptom | Action |
 | --- | --- |
-| **Claude Code** | `/plugin marketplace add izzzzzi/agent-assh` then `/plugin install assh@assh` |
-| **Codex** | `codex plugin marketplace add izzzzzi/agent-assh` then `codex plugin add assh@assh` |
-| **Cursor** | Copy `.cursor/rules/assh.mdc` to your project's `.cursor/rules/` |
-| **Cline** | Copy `.clinerules/assh.md` into your project's `.clinerules/` |
-| **Copilot CLI** | `copilot plugin marketplace add izzzzzi/agent-assh` then `copilot plugin install assh@assh` |
-| **OpenCode** | Copy `skills/assh/` to `.opencode/skills/assh/` in your project, or to `~/.config/opencode/skills/assh/` |
-| **Pi** | `pi install git:github.com/izzzzzi/agent-assh` |
-| **Any agent** | Copy `AGENTS.md` into your project, or paste `SYSTEM_PROMPT_snippet.md` into the system prompt |
-
-Via `ctx7`:
-
-```bash
-ctx7 skills install /izzzzzi/agent-assh assh
-```
-
-## What connect Does
-
-`assh connect`:
-
-- uses the key at `--identity` (default `~/.ssh/id_agent_ed25519`) and creates it if it does not exist;
-- tries key login first;
-- uses `--password-env` only when key login fails;
-- deploys the public key and verifies key login;
-- probes remote capabilities;
-- installs `tmux` non-interactively unless `--no-install-tmux` is set;
-- runs safe cleanup for old trusted `assh` sessions unless `--no-gc` is set;
-- opens a trusted `tmux` session and saves local registry metadata.
-
-## Commands
-
-- `assh connect`: first-contact bootstrap and session open.
-- `assh connect-info`: parse a pasted provider server-info block and connect.
-- `assh prompt`: print the agent instructions (the same text as the skill). `assh --help` prints a JSON manifest for agents; `assh <command> --help` prints flags.
-- `assh session exec|read|close|gc`: persistent tmux workflow.
-- `assh session ps|kill`: process management.
-- `assh session service`: service management (status/restart/start/stop/logs).
-- `assh session exec-async|job-status|job-cancel`: background jobs.
-- `assh session watch`: human observability into the agent's tmux session.
-- `assh session list`: list local sessions from the registry.
-- `assh session export`: export a session (transcript + outputs) to an archive.
-- `assh exec`: run one remote command and store output locally.
-- `assh read`: read stored output with pagination or `--raw`.
-- `assh transfer put|get|read|list|stat|mkdir|rm|mv|sync`: file ops and sync. `transfer read` reads a remote text file over ssh and returns an `output_id` for paginated `assh read`.
-- `assh forward`: port forwarding (start/status/stop).
-- `assh fleet exec`: parallel execution across multiple hosts; returns per-host results and a `failed` count, with output capped at 8 KiB per stream.
-- `assh scan`: return host inventory JSON (OS, CPU, memory, disk, uptime). Linux-oriented: some fields are empty on other systems.
-- `assh capabilities`: inspect remote session support.
-- `assh key-deploy`: low-level key deployment using a password from env.
-- `assh audit`: read local audit events with `--last`, `--host`, and `--failed`; `--savings` summarizes lines withheld by pagination.
-- `assh version`: print version metadata.
-
-## Token Economy
-
-Use metadata first, then read targeted output windows:
-
-```bash
-assh session exec -s f7a2b3c4 -- "journalctl -p warning"   # → "seq":2
-assh session read -s f7a2b3c4 --seq 2 --limit 50              # JSON: content, total_lines, has_more
-assh session read -s f7a2b3c4 --seq 2 --offset 50 --limit 50  # next page
-assh session read -s f7a2b3c4 --seq 2 --stream stderr --limit 50
-```
-
-`--raw` prints the page as plain text without the JSON wrapper:
-
-```bash
-assh session read -s f7a2b3c4 --seq 2 --limit 50 --raw
-```
-
-Pages are counted in lines, not bytes: one very long line is returned whole, so trim it on the server (`| cut -c1-500`).
-
-`assh audit --savings` reports how many output lines were withheld from context by
-pagination (a line metric, not tokens):
-
-```bash
-assh audit --savings
-# {"ok":true,"reads":12,"raw_lines":5000,"served_lines":600,"withheld_lines":4400}
-```
-
-The numbers are summed per read, so paging through one output counts its length once per page: treat it as a rough indicator.
-
-## Agent CLI Examples
-
-Paste this instruction into Codex, Claude Code, OpenCode, or another terminal agent before sharing SSH details:
-
-```text
-Use `assh` for SSH work.
-
-If I paste a provider server-info block, save the exact block to a temporary file with mode 0600, run:
-assh connect-info --file TMP -n NAME
-then delete TMP.
-
-If `connect-info` cannot parse the block, extract host, user, and password yourself. Put the password in a temporary environment variable and run:
-assh connect -H HOST -u USER -E PASSWORD_ENV -n NAME
-then unset the variable.
-
-Never print, log, summarize, or repeat passwords. Use the returned sid and `next_commands` for all remote work.
-```
-
-Minimal per-tool prompts:
-
-```text
-Codex: Use `assh` for all SSH access. For pasted server info, prefer `assh connect-info --file TMP -n NAME`; keep secrets out of command arguments and replies.
-```
-
-```text
-Claude Code: Before SSH work, install/run `assh`. If server credentials are pasted, store them in a 0600 temp file, run `assh connect-info --file TMP -n NAME`, delete the file, and continue with the returned sid.
-```
-
-```text
-OpenCode: Use `assh connect-info` for provider server-info blocks and `assh session exec/read` after connect. Never echo passwords.
-```
+| `output_not_found` | Verify `output_id` and the state directory or the `sid` and `seq` pair. Retry the read. |
+| `tmux_missing` | Check the remote PATH for tmux. For a one-off check use `exec`. |
+| `stdin_pipe_unsupported` | For scripts up to 4 MiB, run `assh session exec -s SID --stdin -- 'bash -s' < script.sh`. |
+| `output_too_large` (v1.5.0) | SSH buffers are limited to 32 MiB per stream. Reduce page size or line length. |
+| `file_too_large` | `transfer read` defaults to 1 MiB (`--max-bytes`). Use `transfer get` for larger files. |
+| `opening:true` (v1.5.0) | Connection lost before confirmation. Check remote state before opening another session. |
 
 ## Security
 
-- A password never goes into a command argument: `connect` and `key-deploy` take the name of an environment variable (`-E`), `connect-info` reads the provider block from a file or stdin. There is no `--password` flag.
-- If key login works, `connect` does not read the password env var.
-- Password values are not written to audit logs. Command text is not written there either; audit entries hold command hashes. The local session transcript does keep command text, so do not inline secrets in commands.
-- Output is redacted by default into `[REDACTED:type]`, with `"redacted":true` in JSON: AWS keys, JWTs, bearer tokens, PEM keys, provider tokens (`ghp_`, `xoxb-`, `sk-`), URL passwords, and `*password*`/`*secret*`/`*token*`/`*api_key*` assignments. This is best-effort hygiene, **not** a security boundary. `--no-redact` (on `exec`, `session read`, `session job-status`, `transfer read`) disables it.
-- `session exec`, `session exec-async`, `exec` and `fleet exec` run a classifier that blocks clearly destructive commands: `rm -r`, `rm` on system paths, `find ... -delete`, `mkfs`, `wipefs`, dangerous `dd`, recursive permission changes and redirects into system paths. `transfer rm` refuses system paths, and with `--recursive` it also refuses user data trees (`/home`, `/opt`, `/srv`, `/root`); recursive cleanup of scratch locations like `/tmp` is allowed.
-- Only `session exec` accepts `--confirm-danger` for an intentional run. `exec`, `exec-async` and `fleet exec` deliberately have no such flag: open a session and use `assh session exec --confirm-danger`. Multi-host destructive execution is intentionally impossible.
-- The classifier matches patterns. It does not look inside scripts passed with `--stdin` or into interpreters, and it does not classify `docker rm`, `DROP DATABASE`, `git reset --hard` and similar. Treat it as a guard against accidents; the remote account's privileges are the real boundary.
-- Declarative safety policy: operators can add denied commands in `~/.config/assh/safety.rules` (one command name per line). The file only **adds** denials and never relaxes built-in rules; it must be mode `0600` and owned by the current user, or loading fails closed (`safety_policy_invalid`).
-- By default ssh runs without a pseudo-terminal (`-T`); `--force-pty` opts in for gateways that require one. `--batch` makes ssh fail instead of prompting for a password or passphrase.
-- `--host-key-policy accept-new` is the default: a host is trusted on first contact and a changed key is refused. Use `strict` for hardened environments. `no-check` is unsafe and should be limited to disposable lab/dev hosts.
-- Remote cleanup only targets sessions with trusted `assh` metadata.
+- Pass the variable name with `-E`. Keep secrets out of commands. The audit log stores command hashes, while the local session transcript stores command text. Masking with `[REDACTED:type]` can miss secrets. `redacted:true` says nothing about command success.
+- The default `--host-key-policy accept-new` trusts a host on first use and rejects changed keys. Use `strict` for preverified hosts. With `--batch`, one-off `exec` fails when interactive authentication is required.
+- `connect --profile readonly` allows inspection commands. `ops` adds selected actions such as `systemctl restart`. The default `admin` profile adds no restrictions. Rules live in `~/.config/assh/profiles.json`. Profiles apply to `session exec`, `exec-async`, `service` and `kill`. Standalone `exec`, `transfer` and `fleet` run outside the session profile.
+- The classifier blocks some dangerous commands. Only `session exec` accepts `--confirm-danger`. The agent must ask the user first. Add extra denials to `~/.config/assh/safety.rules`, one command name per line. The file must be owned by the current user with mode `0600`.
+- Checks do not inspect uploaded scripts and can miss destructive actions. Limit the remote account’s privileges. [Report a vulnerability](SECURITY.md).
+- SSH encrypts traffic. `assh` does not encrypt local history, remote output files or exported archives at rest. Closing a session removes its remote directory. Protect and delete local copies separately.
 
-To report a vulnerability, see [SECURITY.md](SECURITY.md).
+## Environment
 
-## Profiles
+| Variable | Purpose and priority |
+| --- | --- |
+| `ASSH_STATE_DIR` | Overrides the default state directory for the registry, cached pages and audit log. Keep it consistent throughout the task. |
+| `ASSH_CLIENT_ID` (v1.5.0) | Session owner ID. Takes priority over `CODEX_THREAD_ID`. With neither set, `owned` is `false`. |
+| `XDG_CONFIG_HOME` | Base directory for `assh/profiles.json` and `assh/safety.rules` in place of `~/.config`. |
+| `AGENT_ASSH_SKIP_DOWNLOAD=1` | Installs a test stub. Unset it before a normal installation. |
 
-`assh connect --profile readonly` or `--profile ops` restricts what the session may run; `admin` (the default) allows everything. The allow-lists live in `~/.config/assh/profiles.json`, seeded with defaults on first use.
+Default paths are `~/Library/Application Support/assh` on macOS, `$XDG_STATE_HOME/assh` (otherwise `~/.local/state/assh`) on Linux and `%LOCALAPPDATA%\assh` on Windows.
 
-- `readonly`: log and status reads (`journalctl`, `tail`, `cat`, `grep`, `ls`, `df -h`, `systemctl status`, `docker ps`, `docker logs`, ...).
-- `ops`: the read commands plus `systemctl restart|reload`, `docker restart`, `git pull`, `apt update`.
+## Reference
 
-A profile is checked by `session exec`, `session exec-async`, `session service` and `session kill`. Every part of a compound command must be allowed, and command substitution or a redirect into a file is refused. `exec`, `transfer` and `fleet` address a host rather than a session, so no profile applies to them. Like the classifier, a profile is a guardrail, not a security boundary.
+[Connections](skills/assh/references/connect.md) · [Sessions](skills/assh/references/session.md) · [Files](skills/assh/references/transfer.md) · [Servers](skills/assh/references/server.md) · [Security](skills/assh/references/security.md) · [Agent instructions](AGENT_INSTRUCTIONS.md)
 
-## Advantages
+Other tools in the series include [aget](https://github.com/izzzzzi/agent-aget) for browsers, [asearch](https://github.com/izzzzzi/agent-asearch) for search and [aadb](https://github.com/izzzzzi/agent-aadb) for Android.
 
-- One command handles first login, key setup, tmux readiness, cleanup, and session open.
-- ControlMaster connection pooling — repeat calls reuse the SSH socket.
-- Large output stays outside the agent context until explicitly paged in.
-- Persistent sessions preserve working directory and environment between commands.
-- JSON responses are stable for agent parsing.
-- Built-in command safety classifier blocks destructive operations.
-- Background jobs via tmux (exec-async).
-
-## Limitations
-
-- `tmux` sessions are for Unix-like remotes.
-- Package installation is non-interactive; unsupported package managers return machine-readable errors.
-- Interactive password prompts are not supported in v1.
-- `assh` uses the system OpenSSH client; `transfer sync` also needs `rsync` on both machines.
-- `transfer list` and `transfer stat` need GNU `find`/`stat` on the host; elsewhere they return `unsupported_remote`.
-- With `--force-pty`, stderr is merged into stdout and terminal noise (banners, prompts) is stripped heuristically.
-- Run one `session exec` at a time per session: commands share one shell and run in order.
-- One SSH connection per host is reused (ControlMaster) and closes after 5 idle minutes; while commands keep coming it stays open. Changes that apply only to a new login, such as group membership or sshd settings, show up only once it has closed.
-- `session exec` forwards local stdin only with `--stdin` (up to 4 MiB, uploaded to a temporary remote file). Without the flag, piped input such as `cat f | assh session exec -s SID -- "docker exec -i ... cat >f"` is rejected with `{"ok":false,"error":"stdin_pipe_unsupported",...}` instead of wedging the tmux window. `assh exec` does not forward stdin at all; for larger payloads use `assh transfer put`.
-
-## Manual Install
-
-`npm i -g agent-assh` installs a wrapper that downloads the matching Go binary from GitHub Releases. You can also download release archives manually from:
-
-```text
-https://github.com/izzzzzi/agent-assh/releases
-```
-
-The installer verifies the archive SHA-256 against `checksums.txt`, but fetches both from the same release. That protects against truncated or corrupted downloads, **not** against a replaced release: there is no independent signature (Sigstore/cosign) yet. Build from source if you need provenance.
-
-## Russian
-
-See [README.md](README.md).
+[MIT](LICENSE)

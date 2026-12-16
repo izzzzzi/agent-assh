@@ -19,6 +19,7 @@ func newSessionServiceCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "service",
+		Short:         "Manage a remote service",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -51,7 +52,7 @@ func newSessionServiceCommand() *cobra.Command {
 
 			ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(ssh.TimeoutSecond)*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, ssh.TimeoutSecond), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh, ssh.TimeoutSecond), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}

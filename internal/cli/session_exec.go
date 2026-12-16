@@ -37,7 +37,8 @@ func newSessionExecCommand() *cobra.Command {
 	ssh := defaultSSHOptions()
 
 	cmd := &cobra.Command{
-		Use:           "exec -- command",
+		Use:           "exec -s SID [flags] -- 'command'",
+		Short:         "Run in the shared shell and return seq and rc",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -68,18 +69,22 @@ func runSessionExec(cmd *cobra.Command, args []string, opts sessionExecOptions, 
 	}
 
 	userCommand := remoteCommand(args)
+	for _, part := range []string{opts.beforeCmd, userCommand, opts.afterCmd} {
+		if part == "" {
+			continue
+		}
+		if result, handled, errReturn := classifyCommand(cmd, part); handled {
+			return errReturn
+		} else if result.Dangerous && !opts.confirmDanger {
+			return writeError(cmd, "dangerous_command_requires_confirmation",
+				"command looks destructive; ask the user before using --confirm-danger",
+				result.Message)
+		}
+		if err := rejectByProfile(cmd, entry.Profile, part); err != nil {
+			return err
+		}
+	}
 	userCommand = wrapBeforeAfter(userCommand, opts.beforeCmd, opts.afterCmd)
-	if result, handled, errReturn := classifyCommand(cmd, userCommand); handled {
-		return errReturn
-	} else if result.Dangerous && !opts.confirmDanger {
-		return writeError(cmd, "dangerous_command_requires_confirmation",
-			"command looks destructive; rerun with --confirm-danger if intentional",
-			result.Message)
-	}
-	if err := rejectByProfile(cmd, entry.Profile, userCommand); err != nil {
-		return err
-	}
-
 	ctx, cancel := context.WithTimeout(cmd.Context(), time.Duration(opts.timeout+5)*time.Second)
 	defer cancel()
 	// timedOut keeps the remote stdin file in the deferred cleanup: a timed-out
@@ -94,38 +99,36 @@ func runSessionExec(cmd *cobra.Command, args []string, opts sessionExecOptions, 
 	// seq numbers attempts, not guaranteed outputs. It is bumped and persisted
 	// before the command runs so a retry can never reuse a number and overwrite
 	// an earlier output file on the remote. The trade-off is that a timed-out or
-	// failed exec still consumes its number, leaving a gap and no readable
+	// failed exec still consumes its number, potentially leaving no readable
 	// output for it — callers must read the seq returned by the exec that ran.
 	entry, err = session.NextSeq(stateBaseDir(), entry.SID)
 	if err != nil {
 		return writeError(cmd, "internal_error", err.Error(), "")
 	}
 	remoteCommand := buildSessionExecRemote(entry, userCommand, opts.timeout, stdinPath)
-	result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, opts.timeout+5), remoteCommand)
-
-	if strings.Contains(string(result.Stdout), "__ASSH_TIMEOUT__") {
-		timedOut = true
-		return writeError(cmd, "timeout", "session command timed out", sessionTimeoutHint(entry, entry.Seq))
+	if err := state.NewTranscriptStore(stateBaseDir()).Append(entry.SID, entry.Seq, userCommand, nil, nil); err != nil {
+		return writeError(cmd, "internal_error", err.Error(), "command was not started")
 	}
-	if code := lifecycleResultErrorCode(ctx.Err(), result); code != "" {
-		if code == "timeout" {
-			timedOut = true
-			return writeError(cmd, "timeout", sshResultErrorMessage(ctx.Err(), result), sessionTimeoutHint(entry, entry.Seq))
+	result := runSSH(ctx, sessionSSHFromEntry(entry, ssh, opts.timeout+5), remoteCommand)
+
+	rc, stdoutLines, stderrLines, timedOut, known := parseSessionExec(result.Stdout)
+	code := lifecycleResultErrorCode(ctx.Err(), result)
+	if timedOut || code == "timeout" {
+		message := "session command timed out"
+		if !timedOut {
+			message = sshResultErrorMessage(ctx.Err(), result)
 		}
+		timedOut = true
+		return uncertainExec(cmd, entry, "timeout", message)
+	}
+	if code != "" {
 		return registeredSessionLifecycleError(cmd, entry, code, sshResultErrorMessage(ctx.Err(), result))
 	}
-	rc, stdoutLines, stderrLines, parseTimedOut, known := parseSessionExec(result.Stdout)
-	if parseTimedOut {
-		timedOut = true
-		return writeError(cmd, "timeout", "session command timed out", sessionTimeoutHint(entry, entry.Seq))
-	}
 	if !known {
-		hint := "do not blindly retry; run `assh session read -s " + entry.SID +
-			" --seq " + strconv.Itoa(entry.Seq) + " --limit 50` and inspect the session"
-		return writeError(cmd, "command_status_unknown", "session command result markers were not returned", hint)
+		timedOut = true
+		return uncertainExec(cmd, entry, "command_status_unknown", "session command result markers were not returned")
 	}
 	writeAudit("session_exec", entry.SID, entry.Host, entry.User, remoteCommand, rc, stdoutLines, stderrLines)
-	_ = state.NewTranscriptStore(stateBaseDir()).Append(entry.SID, entry.Seq, userCommand, nil, nil)
 
 	return writeJSON(cmd, response.OK{
 		"ok":           true,
@@ -186,7 +189,7 @@ func prepareSessionStdin(ctx context.Context, cmd *cobra.Command, opts sessionEx
 	removeRemote := func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = runSSH(cleanupCtx, sessionSSHFromEntry(entry, ssh.Jump, 30),
+		_ = runSSH(cleanupCtx, sessionSSHFromEntry(entry, ssh, 30),
 			"rm -f "+shellRemotePath(remotePath))
 	}
 	upload := runSCP(ctx, scpCommandFromRegistryEntry(entry, firstNonEmpty(ssh.Jump, entry.Jump)),
@@ -251,33 +254,21 @@ func validateSessionExecArgs(cmd *cobra.Command, opts sessionExecOptions, args [
 	return nil
 }
 
-// wrapBeforeAfter wraps a user command in an optional before/after shell
-// prefix/suffix: `{ before; user; after; }`. Empty before/after collapse away.
-func wrapBeforeAfter(userCommand, beforeCmd, afterCmd string) string {
-	if beforeCmd == "" && afterCmd == "" {
-		return userCommand
+// Check user commands separately before adding internal shell control flow.
+func wrapBeforeAfter(main, before, after string) string {
+	if before != "" {
+		main = "{ " + before + "\n} && { " + main + "\n}"
 	}
-	wrapped := "{ "
-	if beforeCmd != "" {
-		wrapped += beforeCmd + "; "
+	if after != "" {
+		main = main + "\n__assh_main=$?\n{ " + after + "\n}\nsh -c 'exit \"$1\"' sh \"$__assh_main\""
 	}
-	wrapped += userCommand
-	if afterCmd != "" {
-		wrapped += "; " + afterCmd
-	}
-	return wrapped + "; }"
+	return main
 }
 
-// buildSessionExecRemote builds the remote shell command for `session exec`.
-// PTY-gated hosts (RunPod) need a temp script + tmux new-window because
-// tmux send-keys breaks under PTY echo.
 func buildSessionExecRemote(entry session.RegistryEntry, userCommand string, timeout int, stdinPath string) string {
 	if stdinPath != "" {
 		// Group first: a bare `a | b < file` would redirect only b.
 		userCommand = "{ " + userCommand + "; } < " + shellRemotePath(stdinPath)
-	}
-	if entry.ForcePTY {
-		return execSyncRemoteCommandPTY(entry.SID, entry.TmuxName, entry.Seq, userCommand, timeout)
 	}
 	remoteCommand, err := session.ExecRemoteCommand(entry.SID, entry.TmuxName, entry.Seq, userCommand, timeout)
 	if err != nil {
@@ -296,7 +287,7 @@ func rejectByProfile(cmd *cobra.Command, profile, userCommand string) error {
 	if profile == "" {
 		return nil
 	}
-	const hint = "use a different profile or connect without --profile"
+	const hint = "stop and report the profile restriction"
 	profs, err := safety.LoadProfiles(safety.DefaultProfilePath())
 	if err != nil || profs == nil {
 		message := "profile '" + profile + "' could not be loaded"
@@ -321,15 +312,16 @@ func parseSessionExec(stdout []byte) (int, int, int, bool, bool) {
 		!strings.Contains(text, "__ASSH_STDERR_LINES__=") {
 		return -1, 0, 0, false, false
 	}
-	rc := markerInt(text, "__ASSH_RC__", 0)
-	stdoutLines := markerInt(text, "__ASSH_STDOUT_LINES__", 0)
-	stderrLines := markerInt(text, "__ASSH_STDERR_LINES__", 0)
-	return rc, stdoutLines, stderrLines, false, true
+	rc := markerInt(text, "__ASSH_RC__", -1)
+	stdoutLines := markerInt(text, "__ASSH_STDOUT_LINES__", -1)
+	stderrLines := markerInt(text, "__ASSH_STDERR_LINES__", -1)
+	return rc, stdoutLines, stderrLines, false, rc >= 0 && rc <= 255 && stdoutLines >= 0 && stderrLines >= 0
 }
 
-func sessionTimeoutHint(entry session.RegistryEntry, seq int) string {
-	return "the synchronous command exceeded its wait window; do not blindly retry; " +
-		"for long commands use `assh session exec-async -s " + entry.SID + " -- \"cmd\"` then " +
-		"`assh session job-status -s " + entry.SID + " --job-id JOB_ID`; inspect seq " + strconv.Itoa(seq) +
-		" with `assh session read -s " + entry.SID + " --seq " + strconv.Itoa(seq) + " --limit 50`"
+func uncertainExec(cmd *cobra.Command, entry session.RegistryEntry, code, message string) error {
+	return writeFailure(cmd, response.Error{
+		Error: code, Message: message, SID: entry.SID, Seq: entry.Seq,
+		Hint: "do not blindly retry. Check for rc with `assh session read -s " + entry.SID +
+			" --seq " + strconv.Itoa(entry.Seq) + "`",
+	})
 }

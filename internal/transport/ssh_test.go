@@ -306,3 +306,21 @@ func indexOf(values []string, target string) int {
 	}
 	return -1
 }
+
+func TestControlPathSeparatesConnectionSettings(t *testing.T) {
+	base := SSHCommand{Host: "example.com", User: "u", Port: 22}
+	path := base.controlPath()
+	if path == "" {
+		t.Skip("no home")
+	}
+	for _, change := range []func(*SSHCommand){
+		func(c *SSHCommand) { c.Port = 2222 }, func(c *SSHCommand) { c.Identity = "other" },
+		func(c *SSHCommand) { c.Jump = "proxy" }, func(c *SSHCommand) { c.HostKeyPolicy = "strict" },
+	} {
+		c := base
+		change(&c)
+		if c.controlPath() == path {
+			t.Fatalf("shared path for %+v", c)
+		}
+	}
+}

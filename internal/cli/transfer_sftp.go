@@ -18,6 +18,7 @@ func newTransferListCommand() *cobra.Command {
 	var sid string
 	cmd := &cobra.Command{
 		Use:           "list",
+		Short:         "List remote files",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -70,6 +71,7 @@ func newTransferStatCommand() *cobra.Command {
 	var sid string
 	cmd := &cobra.Command{
 		Use:           "stat",
+		Short:         "Inspect a remote path",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -124,6 +126,7 @@ func newTransferMkdirCommand() *cobra.Command {
 	var sid string
 	cmd := &cobra.Command{
 		Use:           "mkdir",
+		Short:         "Create a remote directory",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -173,6 +176,7 @@ func newTransferRmCommand() *cobra.Command {
 	var sid string
 	cmd := &cobra.Command{
 		Use:           "rm",
+		Short:         "Remove a remote path",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -247,6 +251,7 @@ func newTransferMvCommand() *cobra.Command {
 	var sid string
 	cmd := &cobra.Command{
 		Use:           "mv",
+		Short:         "Move a remote path",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,

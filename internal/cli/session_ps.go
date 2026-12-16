@@ -21,6 +21,7 @@ func newSessionProcessListCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "ps",
+		Short:         "List remote processes",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -40,7 +41,7 @@ func newSessionProcessListCommand() *cobra.Command {
 			remoteCommand := remoteProcessListCommand(filter, top)
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh, 30), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}
@@ -78,6 +79,7 @@ func newSessionProcessKillCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "kill",
+		Short:         "Signal a remote process",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,
@@ -115,7 +117,7 @@ func newSessionProcessKillCommand() *cobra.Command {
 				" || echo '{\"ok\":false,\"pid\":'" + strconv.Itoa(pid) + ",\"error\":\"kill failed\"}'"
 			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
-			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh.Jump, 30), remoteCommand)
+			result := runSSH(ctx, sessionSSHFromEntry(entry, ssh, 30), remoteCommand)
 			if code := sshResultErrorCode(ctx.Err(), result); code != "" {
 				return writeError(cmd, code, sshResultErrorMessage(ctx.Err(), result), "")
 			}

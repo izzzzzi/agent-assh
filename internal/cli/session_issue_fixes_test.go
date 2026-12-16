@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/izzzzzi/agent-assh/internal/forward"
+	"github.com/izzzzzi/agent-assh/internal/session"
 	"github.com/izzzzzi/agent-assh/internal/transport"
 )
 
@@ -20,17 +21,6 @@ func TestExecAsyncJobRunsUnderBashFirst(t *testing.T) {
 	}
 	if !strings.Contains(cmd, "~/.assh/sessions/abcdef12/jobs/job_abcdef12_1/rc") {
 		t.Fatalf("job files must live inside the session directory: %s", cmd)
-	}
-}
-
-func TestExecSyncPTYRunnerUsesBashFirst(t *testing.T) {
-	cmd := execSyncRemoteCommandPTY("abcdef12", "assh_abcdef12", 1,
-		"source /root/.profile && ls", 30)
-	if !strings.Contains(cmd, "if command -v bash >/dev/null 2>&1; then bash") {
-		t.Fatalf("missing bash-first runner: %s", cmd)
-	}
-	if strings.Contains(cmd, "-n exec sh -c 'sh ") {
-		t.Fatalf("bare sh runner still present: %s", cmd)
 	}
 }
 
@@ -71,14 +61,15 @@ func TestExecBlockedCommandNeverCallsRunSSH(t *testing.T) {
 // The PTY runner must print every marker parseSessionExec requires; without the
 // stderr one each exec on a --force-pty session ended as command_status_unknown.
 func TestExecSyncPTYRunnerPrintsAllMarkers(t *testing.T) {
-	cmd := execSyncRemoteCommandPTY("abcdef12", "assh_abcdef12", 3, "ls", 30)
+	entry := session.RegistryEntry{SID: "abcdef12", TmuxName: "assh_abcdef12", Seq: 3, ForcePTY: true}
+	cmd := buildSessionExecRemote(entry, "ls", 30, "")
 	for _, marker := range []string{"__ASSH_RC__=", "__ASSH_STDOUT_LINES__=", "__ASSH_STDERR_LINES__="} {
 		if !strings.Contains(cmd, marker) {
 			t.Fatalf("PTY runner misses %s: %s", marker, cmd)
 		}
 	}
-	if !strings.Contains(cmd, "~/.assh/sessions/abcdef12/jobs/exec_3/") {
-		t.Fatalf("PTY job files must live inside the session directory: %s", cmd)
+	if !strings.Contains(cmd, "~/.assh/sessions/abcdef12/3.out") {
+		t.Fatalf("PTY must write directly to the numbered output: %s", cmd)
 	}
 }
 
@@ -131,11 +122,11 @@ func TestTailBytesCutsAtLineBoundary(t *testing.T) {
 }
 
 func TestParseSessionReadHandlesMarkerWithoutLeadingNewline(t *testing.T) {
-	content, total, notFound := parseSessionRead([]byte("__ASSH_TOTAL_LINES__=0"))
+	content, total, _, notFound := parseSessionRead([]byte("__ASSH_TOTAL_LINES__=0"))
 	if content != "" || total != 0 || notFound {
 		t.Fatalf("content=%q total=%d notFound=%v", content, total, notFound)
 	}
-	content, total, _ = parseSessionRead([]byte("a\nb\n\n__ASSH_TOTAL_LINES__=7\n"))
+	content, total, _, _ = parseSessionRead([]byte("a\nb\n\n__ASSH_TOTAL_LINES__=7\n"))
 	if content != "a\nb\n" || total != 7 {
 		t.Fatalf("content=%q total=%d", content, total)
 	}

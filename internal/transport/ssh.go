@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,16 +16,17 @@ import (
 )
 
 type SSHCommand struct {
-	Binary        string
-	Host          string
-	User          string
-	Port          int
-	Identity      string
-	Jump          string
-	TimeoutSecond int
-	HostKeyPolicy string
-	ControlPath   string
-	ForcePTY      bool
+	Stdout, Stderr io.Writer
+	Binary         string
+	Host           string
+	User           string
+	Port           int
+	Identity       string
+	Jump           string
+	TimeoutSecond  int
+	HostKeyPolicy  string
+	ControlPath    string
+	ForcePTY       bool
 	// Batch adds -o BatchMode=yes, which stops ssh from prompting for a
 	// password or key passphrase. Agents set this so a missing credential fails
 	// fast instead of blocking on a prompt no one can answer.
@@ -105,7 +108,9 @@ func (c SSHCommand) controlPath() string {
 	if dir == "" {
 		return ""
 	}
-	hash := sha256.Sum256([]byte(c.target()))
+	// Separate credentials and trust policies even for the same destination.
+	key := strings.Join([]string{c.target(), strconv.Itoa(c.Port), c.Jump, c.Identity, c.HostKeyPolicy}, "\x00")
+	hash := sha256.Sum256([]byte(key))
 	return filepath.Join(dir, fmt.Sprintf("assh-%x.sock", hash[:8]))
 }
 
@@ -126,10 +131,14 @@ func (c SSHCommand) Run(ctx context.Context, remoteCommand string) Result {
 	}
 
 	cmd := exec.CommandContext(ctx, binary, args...)
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var stdout, stderr capture
+	cmd.Stdout, cmd.Stderr = c.Stdout, c.Stderr
+	if cmd.Stdout == nil {
+		cmd.Stdout = &stdout
+	}
+	if cmd.Stderr == nil {
+		cmd.Stderr = &stderr
+	}
 
 	if c.ForcePTY {
 		// With -tt the command must be sent via stdin (not SSH arg), followed
@@ -146,9 +155,12 @@ func (c SSHCommand) Run(ctx context.Context, remoteCommand string) Result {
 		}
 	}
 
+	if stdout.overflow || stderr.overflow {
+		return Result{ExitCode: -1, Err: ErrOutputLimit}
+	}
 	result := Result{
-		Stdout:   stdout.Bytes(),
-		Stderr:   stderr.Bytes(),
+		Stdout:   stdout.buf.Bytes(),
+		Stderr:   stderr.buf.Bytes(),
 		ExitCode: exitCode,
 		Err:      err,
 	}
@@ -196,4 +208,22 @@ func StrictHostKeyChecking(policy string) string {
 	default:
 		return ""
 	}
+}
+
+var ErrOutputLimit = errors.New("SSH output exceeds 32 MiB per stream; use session read or transfer get")
+
+// Drain excess bytes to let the remote command finish; never return a partial success.
+type capture struct {
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (c *capture) Write(p []byte) (int, error) {
+	n := len(p)
+	if remaining := (32 << 20) - c.buf.Len(); n > remaining {
+		c.overflow = true
+		p = p[:remaining]
+	}
+	_, err := c.buf.Write(p)
+	return n, err
 }

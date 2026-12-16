@@ -13,6 +13,7 @@ func newSessionWatchCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "watch",
+		Short:         "Print the command to watch the session",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noPositionalArgs,

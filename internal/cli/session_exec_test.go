@@ -211,8 +211,8 @@ func TestSessionExecConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	t.Setenv("ASSH_STATE_DIR", t.TempDir())
 	entry := session.RegistryEntry{
 		SID:           "abcdef12",
-		Label:         "likeboom",
-		Host:          "80.74.27.102",
+		Label:         "demo",
+		Host:          "192.0.2.10",
 		User:          "root",
 		Port:          22,
 		HostKeyPolicy: "accept-new",
@@ -226,7 +226,7 @@ func TestSessionExecConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	oldRunSSH := runSSH
 	t.Cleanup(func() { runSSH = oldRunSSH })
 	runSSH = func(ctx context.Context, command transport.SSHCommand, remoteCommand string) transport.Result {
-		return transport.Result{ExitCode: 255, Stderr: []byte("Connection closed by 80.74.27.102 port 22")}
+		return transport.Result{ExitCode: 255, Stderr: []byte("Connection closed by 192.0.2.10 port 22")}
 	}
 
 	got := executeSessionJSONError(t, []string{"session", "exec", "-s", "abcdef12", "--", "pwd"})
@@ -236,7 +236,7 @@ func TestSessionExecConnectionClosedReturnsSessionUnreachable(t *testing.T) {
 	}
 	hint, _ := got["hint"].(string)
 	for _, want := range []string{"assh connect", "-i KEY", "-E PASSWORD_ENV",
-		"--ssh-config ALIAS", "80.74.27.102", "root"} {
+		"--ssh-config ALIAS", "192.0.2.10", "root"} {
 		if !strings.Contains(hint, want) {
 			t.Fatalf("hint %q missing %q", hint, want)
 		}
@@ -247,8 +247,8 @@ func TestSessionExecRemoteSessionNotFoundReturnsSessionStale(t *testing.T) {
 	t.Setenv("ASSH_STATE_DIR", t.TempDir())
 	entry := session.RegistryEntry{
 		SID:           "abcdef12",
-		Label:         "likeboom",
-		Host:          "80.74.27.102",
+		Label:         "demo",
+		Host:          "192.0.2.10",
 		User:          "root",
 		Port:          22,
 		HostKeyPolicy: "accept-new",
@@ -279,15 +279,15 @@ func TestSessionExecRemoteSessionNotFoundReturnsSessionStale(t *testing.T) {
 func TestReconnectHintUsesStoredIdentity(t *testing.T) {
 	entry := session.RegistryEntry{
 		SID:      "abcdef12",
-		Label:    "likeboom",
-		Host:     "80.74.27.102",
+		Label:    "demo",
+		Host:     "192.0.2.10",
 		User:     "root",
-		Identity: "/Users/apple/.ssh/likeboom_ed25519",
+		Identity: "/home/demo/.ssh/demo_ed25519",
 	}
 
 	hint := reconnectHint(entry)
 
-	if !strings.Contains(hint, "-i /Users/apple/.ssh/likeboom_ed25519") {
+	if !strings.Contains(hint, "-i /home/demo/.ssh/demo_ed25519") {
 		t.Fatalf("hint did not include stored identity: %q", hint)
 	}
 	if strings.Contains(hint, "-i KEY") {

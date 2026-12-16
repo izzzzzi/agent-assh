@@ -62,23 +62,17 @@ func TestUnknownCommandWithoutNearMissDoesNotGuess(t *testing.T) {
 	}
 }
 
-func TestLevenshtein(t *testing.T) {
-	tests := []struct {
-		a, b string
-		want int
-	}{
-		{"", "", 0},
-		{"abc", "abc", 0},
-		{"abc", "", 3},
-		{"connec", "connect", 1},
-		{"trnasfer", "transfer", 2},
-		{"abc", "xyz", 3},
+func TestNestedCommandHint(t *testing.T) {
+	got := executeFlagError(t, []string{"session", "reed", "-s", "abcdef12"})
+	if !strings.Contains(got["hint"].(string), "assh session read") {
+		t.Fatal(got)
 	}
+}
 
-	for _, tt := range tests {
-		if got := levenshtein(tt.a, tt.b); got != tt.want {
-			t.Fatalf("levenshtein(%q, %q) = %d, want %d", tt.a, tt.b, got, tt.want)
-		}
+func TestMisplacedJobCommand(t *testing.T) {
+	got := executeFlagError(t, []string{"exec-async", "-s", "abcdef12", "--", "pwd"})
+	if got["hint"] != "run assh session exec-async --help" {
+		t.Fatal(got)
 	}
 }
 
@@ -106,14 +100,14 @@ func TestPasswordFlagOnExecExplainsScope(t *testing.T) {
 	}
 }
 
-func TestUnrelatedUnknownFlagKeepsGenericHint(t *testing.T) {
+func TestUnrelatedUnknownFlagPointsToCommandHelp(t *testing.T) {
 	got := executeFlagError(t, []string{"exec", "--local", "-H", "example.com", "--", "echo hi"})
 	hint, _ := got["hint"].(string)
 	if strings.Contains(hint, "first-login") {
 		t.Fatalf("hint %q should not mention password scope for an unrelated flag", hint)
 	}
-	if !strings.Contains(hint, "assh --help") {
-		t.Fatalf("hint %q should point at the help manifest", hint)
+	if !strings.Contains(hint, "assh exec --help") {
+		t.Fatalf("hint %q should point at command help", hint)
 	}
 }
 
@@ -352,7 +346,7 @@ func TestRootHelpManifestIncludesWorkflowCommands(t *testing.T) {
 		"assh session exec -s SID --",
 		"dangerous_command_requires_confirmation",
 		"--confirm-danger",
-		"assh session read -s SID --seq 1 --limit 50",
+		"assh session read -s SID --seq SEQ --limit 50",
 		"AGENT_INSTRUCTIONS.md",
 		"SYSTEM_PROMPT_snippet.md",
 	} {

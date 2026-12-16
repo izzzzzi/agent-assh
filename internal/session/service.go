@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,9 @@ type Metadata struct {
 }
 
 type RegistryEntry struct {
+	ClientID      string    `json:"client_id,omitempty"`
+	Opening       bool      `json:"opening,omitempty"`
+	LastUsed      time.Time `json:"last_used"`
 	SID           string    `json:"sid"`
 	Label         string    `json:"label"`
 	Host          string    `json:"host"`
@@ -102,8 +106,9 @@ func OpenRemoteCommand(metaJSON string, tmuxName string) (string, error) {
 
 	parts := []string{
 		"command -v tmux >/dev/null 2>&1 || { echo tmux_missing >&2; exit 127; }",
+		"umask 077",
 		"mkdir -p " + sessionRoot,
-		"mkdir -p " + sessionDir,
+		"mkdir " + sessionDir,
 		"printf %s " + remote.SingleQuote(metaJSON) + " > " + metaPath,
 		"tmux new-session -d -s " + remote.SingleQuote(tmuxName),
 	}
@@ -131,20 +136,26 @@ func ExecRemoteCommand(sid, tmuxName string, seq int, command string, waitSecond
 	errPath := dir + "/" + seqText + ".err"
 	rc := dir + "/" + seqText + ".rc"
 	lineCount := lineCountCommand()
-	wrapped := buildSessionExecWrap(command, out, errPath, rc)
-	return "mkdir -p " + dir + " || exit $?; " +
+	script := dir + "/" + seqText + ".sh"
+	target := remote.SingleQuote("=" + tmuxName)
+	// Send only a short source command through the interactive pane, including on PTY gateways.
+	invoke := ". " + script
+	if exitCommand.MatchString(command) {
+		invoke = "( " + invoke + " )"
+	}
+	wrapped := invoke + " > " + out + " 2> " + errPath +
+		"; __assh_rc=$?; rm -f " + script + "; echo \"$__assh_rc\" > " + rc
+	return "umask 077; command -v tmux >/dev/null 2>&1 || { echo tmux_missing >&2; exit 127; }; " +
+		"tmux has-session -t " + target + " 2>/dev/null || { echo session_not_found >&2; exit 3; }; " +
+		"printf '%s\\n' " + remote.SingleQuote(command) + " > " + script + " || exit $?; " +
 		"rm -f " + rc + " || exit $?; " +
-		"command -v tmux >/dev/null 2>&1 || { echo tmux_missing >&2; exit 127; }; " +
-		"tmux has-session -t " + remote.SingleQuote(tmuxName) + " 2>/dev/null " +
-		"|| { echo session_not_found >&2; exit 3; }; " +
-		"tmux send-keys -t " + remote.SingleQuote(tmuxName) + " " + remote.SingleQuote(wrapped) + " Enter " +
-		"|| { echo tmux_send_failed >&2; exit 3; }; " +
+		"tmux send-keys -t " + target + ": " + remote.SingleQuote(wrapped) +
+		" Enter || { echo tmux_send_failed >&2; exit 3; }; " +
 		quickPollSnippet(rc) +
 		"i=0; while [ $i -lt " + waitText + " ] && [ ! -f " + rc + " ]; do i=$((i+1)); sleep 1; done; " +
 		"test -f " + rc + " || { echo __ASSH_TIMEOUT__; exit 124; }; " +
 		"printf '__ASSH_RC__=%s\\n' \"$(cat " + rc + ")\"; " +
-		"printf '__ASSH_STDOUT_LINES__=%s\\n' \"$(" + lineCount + " " + out + ")\"; " +
-		"printf '__ASSH_STDERR_LINES__=%s\\n' \"$(" + lineCount + " " + errPath + ")\"", nil
+		cacheLineCount(lineCount, out, "STDOUT") + "; " + cacheLineCount(lineCount, errPath, "STDERR"), nil
 }
 
 // quickPollSnippet checks for the rc file twice within the first half second,
@@ -174,16 +185,8 @@ func AliveRemoteCommand(sid, tmuxName string) (string, error) {
 		"echo assh_session_alive", nil
 }
 
-// buildSessionExecWrap assembles the remote shell snippet that runs the user
-// command inside a tmux window, captures its rc/stdout/stderr, and restores the
-// exit builtin afterward. Kept separate so the caller stays readable.
-func buildSessionExecWrap(command, out, errPath, rc string) string {
-	return "__assh_exit_defined=0; exit() { return \"$1\"; } 2>/dev/null && __assh_exit_defined=1; " +
-		"{ " + command + "; } > " + out + " 2> " + errPath + "; " +
-		"__assh_rc=$?; " +
-		"if [ \"$__assh_exit_defined\" = 1 ]; then unset -f exit 2>/dev/null || true; fi; " +
-		"echo \"$__assh_rc\" > " + rc
-}
+// An explicit exit must terminate its command without killing the persistent shell.
+var exitCommand = regexp.MustCompile(`(^|[;&|()\s])exit([;&|()\s]|$)`)
 
 func ReadRemoteCommand(sid string, seq int, stream string, offset int, limit int) (string, error) {
 	if !remote.SafeSID(sid) {
@@ -203,49 +206,73 @@ func ReadRemoteCommand(sid string, seq int, stream string, offset int, limit int
 	if stream == "stderr" {
 		ext = "err"
 	}
-	file := sessionDir(sid) + "/" + strconv.Itoa(seq) + "." + ext
+	base := sessionDir(sid) + "/" + strconv.Itoa(seq)
+	file := base + "." + ext
 	start := offset + 1
 	return "test -f " + file + " || { echo __ASSH_NOT_FOUND__; exit 0; }; " +
-		"total=$(" + lineCountCommand() + " " + file + "); " +
+		"rc=''; if test -s " + base + ".rc; then read -r rc < " + base + ".rc || exit 3; fi; " +
+		"if test -s " + file + ".lines; then total=$(cat " + file + ".lines); else " +
+		"total=$(" + lineCountCommand() + " " + file + ") || exit 3; fi; " +
 		"tail -n +" + strconv.Itoa(start) + " " + file + " | head -n " + strconv.Itoa(limit) + "; " +
-		"printf '\\n__ASSH_TOTAL_LINES__=%s\\n' \"$total\"", nil
+		"printf '\\n__ASSH_TOTAL_LINES__=%s:%s\\n' \"$total\" \"$rc\"", nil
 }
 
-func CloseRemoteCommand(sid, tmuxName string) (string, error) {
-	if err := validateSessionTarget(sid, tmuxName); err != nil {
+func (e RegistryEntry) IdleSince() time.Time {
+	if e.LastUsed.After(e.CreatedAt) {
+		return e.LastUsed
+	}
+	return e.CreatedAt
+}
+
+func (e RegistryEntry) Expired(now time.Time) bool {
+	return (Metadata{CreatedAt: e.IdleSince(), TTLSeconds: e.TTLSeconds}).Expired(now)
+}
+
+// A failed probe is not evidence that a session disappeared.
+func presence(target string) string {
+	return "command -v tmux >/dev/null 2>&1 || { echo tmux_missing >&2; exit 127; }; " +
+		"live=1; why=$(LC_ALL=C tmux has-session -t " + target + " 2>&1) || case \"$why\" in " +
+		"*'no server running on '*|*'no sessions'|*\"can't find session:\"*|*'No such file or directory'*) live=0;; " +
+		"*) echo \"$why\" >&2; exit 3;; esac; "
+}
+
+func CloseRemoteCommand(sid, name string) (string, error) {
+	return cleanupRemoteCommand(sid, name, 0)
+}
+
+func GCRemoteCommand(sid, name string, idle time.Duration) (string, error) {
+	if idle < time.Second {
+		return "", errors.New("idle threshold must be at least one second")
+	}
+	return cleanupRemoteCommand(sid, name, idle)
+}
+
+func cleanupRemoteCommand(sid, name string, idle time.Duration) (string, error) {
+	if err := validateSessionTarget(sid, name); err != nil {
 		return "", err
 	}
-
 	dir := sessionDir(sid)
-	metaPath := dir + "/meta.json"
-	return cleanupRemoteCommand(dir, metaPath, sid, tmuxName), nil
-}
-
-func GCRemoteCommand(sid, tmuxName string) (string, error) {
-	if err := validateSessionTarget(sid, tmuxName); err != nil {
-		return "", err
+	meta := dir + "/meta.json"
+	target := remote.SingleQuote("=" + name)
+	guard := ""
+	if idle > 0 {
+		// A detached single shell is the only safe automatic cleanup candidate.
+		guard = "p=$(tmux list-panes -s -t " + target +
+			" -F '#{session_attached}:#{pane_current_command}:#{session_activity}') || exit 3; " +
+			"case \"$p\" in 0:bash:*|0:sh:*|0:zsh:*|0:dash:*) ;; *) echo session_busy >&2; exit 4;; esac; " +
+			"t=${p##*:}; case \"${p#*:*:}\" in ''|*[!0-9]*) echo session_busy >&2; exit 4;; esac; " +
+			"now=$(date +%s) || exit 3; test $((now-t)) -ge " + strconv.FormatInt(int64(idle/time.Second), 10) +
+			" || { echo session_busy >&2; exit 4; }; " +
+			"for f in " + dir + "/*.out; do " +
+			"test ! -f \"$f\" || test -s \"${f%.out}.rc\" || { echo session_busy >&2; exit 4; }; done; "
 	}
-
-	dir := sessionDir(sid)
-	metaPath := dir + "/meta.json"
-	return cleanupRemoteCommand(dir, metaPath, sid, tmuxName), nil
-}
-
-// cleanupRemoteCommand builds the shared close/gc remote snippet: validate
-// metadata, kill the tmux session if present, and remove the session dir.
-func cleanupRemoteCommand(dir, metaPath, sid, tmuxName string) string {
-	quotedTmuxName := remote.SingleQuote(tmuxName)
-	return "test -f " + metaPath + " || exit 0; " +
-		"command -v tmux >/dev/null 2>&1 || { echo tmux_missing >&2; exit 127; }; " +
-		metadataValidationCommand(metaPath, sid, tmuxName) + "; " +
-		killSessionSnippet(quotedTmuxName) + "; " +
-		"rm -rf " + dir
-}
-
-// killSessionSnippet kills the tmux session if it exists.
-func killSessionSnippet(quotedTmuxName string) string {
-	return "if tmux has-session -t " + quotedTmuxName + " 2>/dev/null; " +
-		"then tmux kill-session -t " + quotedTmuxName + " || exit $?; fi"
+	return presence(target) +
+		"if [ \"$live\" = 0 ] && [ ! -e " + dir + " ]; then exit 0; fi; " +
+		"test -f " + meta + " && test ! -L " + dir + " && test ! -L " + meta +
+		" || { echo metadata_validation_failed >&2; exit 3; }; " +
+		metadataValidationCommand(meta, sid, name) + "; " +
+		"if [ \"$live\" = 1 ]; then " + guard + "tmux kill-session -t " + target + " || exit $?; " + presence(target) +
+		"test \"$live\" = 0 || exit 3; fi; rm -rf " + dir, nil
 }
 
 func metadataValidationCommand(metaPath, sid, tmuxName string) string {
@@ -309,10 +336,14 @@ func SaveRegistry(baseDir string, entry RegistryEntry) error {
 }
 
 func LoadRegistry(baseDir, sid string) (RegistryEntry, error) {
+	return loadEntry(baseDir, "sessions", sid)
+}
+
+func loadEntry(baseDir, folder, sid string) (RegistryEntry, error) {
 	if !remote.SafeSID(sid) {
 		return RegistryEntry{}, errors.New("invalid session id")
 	}
-	body, err := os.ReadFile(filepath.Join(baseDir, "sessions", sid+".json"))
+	body, err := os.ReadFile(filepath.Join(baseDir, folder, sid+".json"))
 	if err != nil {
 		return RegistryEntry{}, err
 	}
@@ -331,6 +362,15 @@ func LoadRegistry(baseDir, sid string) (RegistryEntry, error) {
 // processes started at once cannot be handed the same number and overwrite each
 // other's remote output files.
 func NextSeq(baseDir, sid string) (RegistryEntry, error) {
+	return recordActivity(baseDir, sid, true)
+}
+
+func Touch(baseDir, sid string) error {
+	_, err := recordActivity(baseDir, sid, false)
+	return err
+}
+
+func recordActivity(baseDir, sid string, allocate bool) (RegistryEntry, error) {
 	if !remote.SafeSID(sid) {
 		return RegistryEntry{}, errors.New("invalid session id")
 	}
@@ -343,7 +383,10 @@ func NextSeq(baseDir, sid string) (RegistryEntry, error) {
 	if err != nil {
 		return RegistryEntry{}, err
 	}
-	entry.Seq++
+	entry.LastUsed = time.Now().UTC()
+	if allocate {
+		entry.Seq++
+	}
 	if err := SaveRegistry(baseDir, entry); err != nil {
 		return RegistryEntry{}, err
 	}
@@ -380,6 +423,28 @@ func lockRegistry(path string) (func(), error) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// ArchiveRegistry keeps local export possible without exposing a closed SID to session list.
+func ArchiveRegistry(base, sid string) error {
+	if !remote.SafeSID(sid) {
+		return errors.New("invalid session id")
+	}
+	src := filepath.Join(base, "sessions", sid+".json")
+	unlock, err := lockRegistry(src + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	dir := filepath.Join(base, "closed")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	err = os.Rename(src, filepath.Join(dir, sid+".json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func DeleteRegistry(baseDir, sid string) error {
@@ -421,4 +486,37 @@ func (m Metadata) Expired(now time.Time) bool {
 		return false
 	}
 	return m.CreatedAt.Add(time.Duration(m.TTLSeconds) * time.Second).Before(now)
+}
+
+// Persist the intent first. A dropped SSH response must leave a recoverable SID.
+func PrepareOpen(base string, m Metadata, e *RegistryEntry) (string, error) {
+	body, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	command, err := OpenRemoteCommand(string(body), m.TmuxName)
+	if err != nil {
+		return "", err
+	}
+	e.SID, e.Label, e.TmuxName = m.SID, m.Label, m.TmuxName
+	e.CreatedAt, e.TTLSeconds, e.ClientID = m.CreatedAt, m.TTLSeconds, m.ClientID
+	e.Opening = true
+	return command, SaveRegistry(base, *e)
+}
+
+func RecoveryHint(sid string) string {
+	return "open not confirmed; check session list and clean up with assh session close -s " + sid
+}
+
+func DiscoverRemoteCommand() string {
+	return "rows=$(LC_ALL=C tmux list-sessions -F " +
+		"'#{session_name} #{session_attached} #{session_windows} #{session_activity}' 2>&1) || " +
+		"case \"$rows\" in *'no server running on '*|*'no sessions'|*'No such file or directory'*) exit 0;; " +
+		"*) exit 3;; esac; " +
+		"printf '%s\\n' \"$rows\" | grep '^assh_' || true"
+}
+
+func cacheLineCount(awk, file, stream string) string {
+	return "n=$(" + awk + " " + file + ") || exit 3; echo \"$n\" > " + file + ".lines; " +
+		"printf '__ASSH_" + stream + "_LINES__=%s\\n' \"$n\""
 }

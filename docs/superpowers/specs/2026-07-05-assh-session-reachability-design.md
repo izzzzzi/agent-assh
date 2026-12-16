@@ -94,7 +94,7 @@ Optionally add a future `session list --check` or `session doctor -s SID` comman
 Hints should not contain secrets. They should use example values and the stored registry host/user/name where safe:
 
 ```text
-reconnect with explicit auth: assh connect -H 80.74.27.102 -u root -i KEY -n likeboom or assh connect -H 80.74.27.102 -u root -E PASSWORD_ENV -n likeboom; prefer --ssh-config ALIAS for repeat use
+reconnect with explicit auth: assh connect -H 192.0.2.10 -u root -i KEY -n demo or assh connect -H 192.0.2.10 -u root -E PASSWORD_ENV -n demo; prefer --ssh-config ALIAS for repeat use
 ```
 
 If the registry has `Identity`, mention retrying the same identity. If not, explicitly say no identity was stored and an explicit `-i`, `-E`, or `--ssh-config` is required.
