@@ -1,11 +1,14 @@
 package state
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func TestOutputStoreWriteAndReadPage(t *testing.T) {
@@ -395,5 +398,54 @@ func TestReadPageSkipsHugeUnterminatedFragments(t *testing.T) {
 	body, n, err := readPage(strings.NewReader(strings.Repeat("x", 1<<20)+"\nend"), 1, 1)
 	if err != nil || n != 2 || body != "end" {
 		t.Fatalf("%q %d %v", body, n, err)
+	}
+}
+
+func TestReadPageBlockBoundaries(t *testing.T) {
+	const block = 64 << 10
+	wide := strings.Repeat("x", block-1) + "\r\n"
+	last := strings.Repeat("y", block-2)
+	data := strings.Repeat("\n", block) + wide + "\n" + last
+	for _, tt := range []struct {
+		offset, limit int
+		want          string
+	}{
+		{block - 1, 2, "\n" + wide},
+		{block, 1, wide},
+		{block + 1, 1, "\n"},
+		{block + 2, maxInt(), last},
+		{maxInt(), maxInt(), ""},
+		{0, maxInt(), data},
+	} {
+		src := iotest.DataErrReader(strings.NewReader(data))
+		got, total, err := readPage(src, tt.offset, tt.limit)
+		if err != nil || total != block+3 || got != tt.want {
+			t.Fatalf("readPage(%d, %d) returned %d bytes, %d lines, %v", tt.offset, tt.limit, len(got), total, err)
+		}
+	}
+}
+
+func TestReadPageReportsErrorAfterWindow(t *testing.T) {
+	src := io.MultiReader(strings.NewReader(strings.Repeat("ok\n", 1<<16)), iotest.ErrReader(io.ErrUnexpectedEOF))
+	body, total, err := readPage(src, 0, 1)
+	if err != io.ErrUnexpectedEOF || body != "" || total != 0 {
+		t.Fatalf("readPage returned %q, %d, %v", body, total, err)
+	}
+}
+
+func BenchmarkReadPage(b *testing.B) {
+	for _, row := range []string{"1\n", strings.Repeat("x", 63) + "\n"} {
+		lines := (4 << 20) / len(row)
+		data := strings.Repeat(row, lines)
+		want := strings.Repeat(row, 50)
+		b.Run(fmt.Sprintf("%dB", len(row)), func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			for i := 0; i < b.N; i++ {
+				body, total, err := readPage(strings.NewReader(data), lines/2+17, 50)
+				if err != nil || total != lines || body != want {
+					b.Fatalf("readPage returned %d bytes, %d, %v", len(body), total, err)
+				}
+			}
+		})
 	}
 }
