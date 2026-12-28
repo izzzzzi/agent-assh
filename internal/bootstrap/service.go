@@ -228,8 +228,8 @@ func (s Service) reuseSession(ctx context.Context, req Request, target SSHTarget
 			return session.RegistryEntry{}, false
 		}
 		result := s.RunSSH(ctx, target, command)
-		reply := strings.TrimSpace(string(result.Stdout))
-		if sshErrorCode(ctx.Err(), result) == "" && strings.HasSuffix("\n"+reply, "\nassh_session_alive") {
+		reply := "\n" + string(result.Stdout) + "\n"
+		if sshErrorCode(ctx.Err(), result) == "" && strings.Contains(reply, "\nassh_session_alive\n") {
 			return entry, true
 		}
 		return session.RegistryEntry{}, false

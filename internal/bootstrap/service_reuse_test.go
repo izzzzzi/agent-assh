@@ -56,7 +56,7 @@ func TestRunReuseReturnsLiveSessionWithoutRebootstrapping(t *testing.T) {
 				if !strings.Contains(command, "assh_aabbccdd") {
 					t.Fatalf("liveness probe targeted the wrong session: %s", command)
 				}
-				return SSHResult{ExitCode: 0, Stdout: []byte("assh_session_alive\n")}
+				return SSHResult{ExitCode: 0, Stdout: []byte("assh_session_alive\nSession ended.\n")}
 			case command == probeCommand:
 				t.Fatalf("reused session should skip the capability probe: %s", command)
 				return SSHResult{}
@@ -254,7 +254,7 @@ func TestRunReusePrefersNewestLiveCandidate(t *testing.T) {
 				t.Fatalf("wrong probe target: %+v", target)
 			}
 			return SSHResult{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\nlive:assh_bbbbbbbb\n" +
-				"live:assh_cccccccc1\nlive:assh_dddddddd\n__ASSH_LIVE_END__")}
+				"live:assh_cccccccc1\nlive:assh_dddddddd\n__ASSH_LIVE_END__\nlive:assh_cccccccc\nSession ended.")}
 		},
 	}
 
@@ -273,7 +273,11 @@ func TestReuseRejectsUnconfirmedProbe(t *testing.T) {
 		}
 		for _, result := range []SSHResult{
 			{},
+			{Stdout: []byte("echo assh_session_alive\nassh_session_alive_extra\nSession ended.")},
+			{Stdout: []byte("assh_session_alive\nSession ended."), ExitCode: 255},
 			{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\n")},
+			{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\n__ASSH_LIVE_END__x\nSession ended.")},
+			{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\nSession ended.\n__ASSH_LIVE_END__")},
 			{Stdout: []byte("live:assh_aaaaaaaa\n__ASSH_LIVE_END__\n")},
 			{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\n__ASSH_LIVE_END__\n"), ExitCode: 255},
 		} {

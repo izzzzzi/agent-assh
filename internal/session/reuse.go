@@ -26,18 +26,20 @@ func LiveNamesRemoteCommand() string {
 	return "echo " + liveBegin + "; tmux list-sessions -F 'live:#{session_name}' && echo " + liveEnd
 }
 
-// Only trust complete replies, including when a PTY strips the final newline.
+// PTY gateways can print a banner or a logout message outside the markers.
 func ParseLiveNames(stdout []byte) map[string]bool {
-	_, names, started := strings.Cut("\n"+string(stdout), "\n"+liveBegin+"\n")
-	names, ended := strings.CutSuffix(strings.TrimSuffix(names, "\n"), "\n"+liveEnd)
+	_, names, started := strings.Cut("\n"+string(stdout)+"\n", "\n"+liveBegin+"\n")
+	names, _, ended := strings.Cut(names, "\n"+liveEnd+"\n")
 	if !started || !ended {
 		return nil
 	}
 	live := make(map[string]bool)
 	for _, line := range strings.Split(names, "\n") {
-		if name, ok := strings.CutPrefix(line, "live:"); ok {
-			live[name] = true
+		name, ok := strings.CutPrefix(line, "live:")
+		if !ok {
+			return nil
 		}
+		live[name] = true
 	}
 	return live
 }
