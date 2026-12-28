@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -85,9 +86,8 @@ type Filter struct {
 	Failed bool
 }
 
-// Read streams the audit log line by line. With filter.Last > 0 only the last
-// Last matching events are kept in memory — one overwritten slot per older
-// match — so reading a large log for a tail does not scale with file size.
+// Read scans the whole log and returns matching events in file order.
+// A positive Last bounds the number of matches kept in memory.
 func Read(path string, filter Filter) ([]Event, error) {
 	file, err := os.Open(path)
 	if os.IsNotExist(err) {
@@ -99,6 +99,7 @@ func Read(path string, filter Filter) ([]Event, error) {
 	defer func() { _ = file.Close() }()
 
 	events := make([]Event, 0)
+	oldest := 0
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	for scanner.Scan() {
@@ -120,13 +121,20 @@ func Read(path string, filter Filter) ([]Event, error) {
 			continue
 		}
 		if filter.Last > 0 && len(events) == filter.Last {
-			copy(events, events[1:])
-			events = events[:filter.Last-1]
+			events[oldest] = event
+			oldest = (oldest + 1) % len(events)
+			continue
 		}
 		events = append(events, event)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
+	}
+	if oldest != 0 {
+		// Rotate the full ring back to file order in place.
+		slices.Reverse(events[:oldest])
+		slices.Reverse(events[oldest:])
+		slices.Reverse(events)
 	}
 	return events, nil
 }
