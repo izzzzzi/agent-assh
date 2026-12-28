@@ -166,25 +166,6 @@ func quickPollSnippet(rc string) string {
 	return "sleep 0.15 2>/dev/null; test -f " + rc + " || sleep 0.35 2>/dev/null; "
 }
 
-// AliveRemoteCommand reports whether the tmux session backing sid is still
-// running. `connect --reuse` uses it to decide whether a registered session can
-// be handed back instead of opening a second one.
-//
-// A missing tmux binary and a missing session are both failures here but must
-// stay distinguishable: the caller treats "tmux is gone" as a reason to
-// re-bootstrap, while "session is gone" is the ordinary case of a session that
-// already exited. Exit 127 mirrors the tmux_missing convention used elsewhere in
-// this package; exit 3 mirrors ExecRemoteCommand's session_not_found.
-func AliveRemoteCommand(sid, tmuxName string) (string, error) {
-	if err := validateSessionTarget(sid, tmuxName); err != nil {
-		return "", err
-	}
-	return "command -v tmux >/dev/null 2>&1 || { echo tmux_missing >&2; exit 127; }; " +
-		"tmux has-session -t " + remote.SingleQuote(tmuxName) + " 2>/dev/null " +
-		"|| { echo session_not_found >&2; exit 3; }; " +
-		"echo assh_session_alive", nil
-}
-
 // An explicit exit must terminate its command without killing the persistent shell.
 var exitCommand = regexp.MustCompile(`(^|[;&|()\s])exit([;&|()\s]|$)`)
 

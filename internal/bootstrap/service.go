@@ -203,16 +203,8 @@ func (s Service) authenticate(ctx context.Context, req Request, target SSHTarget
 	return keyDeployed, nil
 }
 
-// reuseSession looks for an already-open session for the same target so
-// `connect --reuse` can return an existing sid instead of opening a second tmux
-// session on the same host.
-//
-// Every candidate is confirmed with a live `tmux has-session` over SSH before it
-// is returned. Returning a sid that no longer works would be worse than not
-// reusing at all: the caller would issue `session exec` against a dead session
-// and land in exactly the session_unreachable path this flag exists to avoid.
-// Candidates are probed newest-first and the first live one wins, so a healthy
-// recent session is not rejected because an older dead entry sorts first.
+// Every eligible candidate uses the authenticated target, so one live tmux
+// snapshot suffices to select the newest exact match.
 func (s Service) reuseSession(ctx context.Context, req Request, target SSHTarget) (session.RegistryEntry, bool) {
 	entries, err := session.ListRegistry(req.StateDir)
 	if err != nil {
@@ -220,34 +212,41 @@ func (s Service) reuseSession(ctx context.Context, req Request, target SSHTarget
 	}
 
 	now := time.Now().UTC()
-	candidates := make([]session.RegistryEntry, 0, len(entries))
+	candidates := entries[:0]
 	for _, entry := range entries {
-		if !reusableTarget(entry, req) {
-			continue
+		if reusableTarget(entry, req) && !entry.Expired(now) {
+			candidates = append(candidates, entry)
 		}
-		if entry.Expired(now) {
-			continue
-		}
-		candidates = append(candidates, entry)
 	}
+	switch len(candidates) {
+	case 0:
+		return session.RegistryEntry{}, false
+	case 1:
+		entry := candidates[0]
+		command, err := session.AliveRemoteCommand(entry.SID, entry.TmuxName)
+		if err != nil {
+			return session.RegistryEntry{}, false
+		}
+		result := s.RunSSH(ctx, target, command)
+		reply := "\n" + string(result.Stdout) + "\n"
+		if sshErrorCode(ctx.Err(), result) == "" && strings.Contains(reply, "\nassh_session_alive\n") {
+			return entry, true
+		}
+		return session.RegistryEntry{}, false
+	}
+
+	result := s.RunSSH(ctx, target, session.LiveNamesRemoteCommand())
+	if sshErrorCode(ctx.Err(), result) != "" {
+		return session.RegistryEntry{}, false
+	}
+	live := session.ParseLiveNames(result.Stdout)
 	sort.Slice(candidates, func(i, j int) bool {
 		return candidates[i].CreatedAt.After(candidates[j].CreatedAt)
 	})
-
 	for _, entry := range candidates {
-		command, err := session.AliveRemoteCommand(entry.SID, entry.TmuxName)
-		if err != nil {
-			continue
+		if live[entry.TmuxName] {
+			return entry, true
 		}
-		probeTarget := target
-		probeTarget.Identity = entry.Identity
-		probeTarget.Jump = entry.Jump
-		probeTarget.HostKeyPolicy = entry.HostKeyPolicy
-		probeTarget.ForcePTY = entry.ForcePTY
-		if code := sshErrorCode(ctx.Err(), s.RunSSH(ctx, probeTarget, command)); code != "" {
-			continue
-		}
-		return entry, true
 	}
 	return session.RegistryEntry{}, false
 }

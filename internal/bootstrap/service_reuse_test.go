@@ -14,6 +14,8 @@ import (
 func liveEntry(req Request, sid string, createdAt time.Time) session.RegistryEntry {
 	return session.RegistryEntry{
 		SID:           sid,
+		ClientID:      req.ClientID,
+		ForcePTY:      req.ForcePTY,
 		Label:         "deploy",
 		Host:          req.Host,
 		User:          req.User,
@@ -54,7 +56,7 @@ func TestRunReuseReturnsLiveSessionWithoutRebootstrapping(t *testing.T) {
 				if !strings.Contains(command, "assh_aabbccdd") {
 					t.Fatalf("liveness probe targeted the wrong session: %s", command)
 				}
-				return SSHResult{ExitCode: 0, Stdout: []byte("assh_session_alive\n")}
+				return SSHResult{ExitCode: 0, Stdout: []byte("assh_session_alive\nSession ended.\n")}
 			case command == probeCommand:
 				t.Fatalf("reused session should skip the capability probe: %s", command)
 				return SSHResult{}
@@ -220,56 +222,70 @@ func TestRunReuseIgnoresOtherTargets(t *testing.T) {
 	}
 }
 
-// TestRunReusePrefersNewestLiveCandidate pins the newest-first ordering. Both
-// entries match the target; the newer one is alive. Probing it first means the
-// older entry is never contacted, so exactly one probe is expected. Without the
-// sort, os.ReadDir's filename order would probe the older one first.
 func TestRunReusePrefersNewestLiveCandidate(t *testing.T) {
 	req := validRequest(t)
-	req.Reuse = true
-	older := liveEntry(req, "aaaaaaaa", time.Now().UTC().Add(-time.Hour))
-	newer := liveEntry(req, "bbbbbbbb", time.Now().UTC())
-	for _, entry := range []session.RegistryEntry{older, newer} {
+	req.Reuse, req.ForcePTY, req.ClientID = true, true, "owner"
+	now := time.Now().UTC()
+	older := liveEntry(req, "aaaaaaaa", now.Add(-2*time.Hour))
+	newer := liveEntry(req, "bbbbbbbb", now.Add(-time.Hour))
+	stale := liveEntry(req, "cccccccc", now)
+	other := liveEntry(req, "dddddddd", now)
+	other.ClientID = "other"
+	for _, entry := range []session.RegistryEntry{older, newer, stale, other} {
 		if err := session.SaveRegistry(req.StateDir, entry); err != nil {
-			t.Fatalf("SaveRegistry(%s) error = %v", entry.SID, err)
+			t.Fatal(err)
 		}
 	}
 
-	var probed []string
+	calls := 0
 	service := Service{
 		EnsureKeyPair: func(string) error { return nil },
 		NewID:         func() (string, error) { return "abc12345", nil },
-		RunSSH: func(_ context.Context, _ SSHTarget, command string) SSHResult {
-			switch {
-			case command == keyCheckCommand:
-				return SSHResult{ExitCode: 0}
-			case aliveCommand(command):
-				switch {
-				case strings.Contains(command, "assh_aaaaaaaa"):
-					probed = append(probed, "aaaaaaaa")
-					return SSHResult{ExitCode: 3, Stderr: []byte("session_not_found\n")}
-				case strings.Contains(command, "assh_bbbbbbbb"):
-					probed = append(probed, "bbbbbbbb")
-					return SSHResult{ExitCode: 0, Stdout: []byte("assh_session_alive\n")}
-				}
-				t.Fatalf("probe for unknown session: %s", command)
-				return SSHResult{}
-			default:
-				t.Fatalf("unexpected command: %s", command)
+		RunSSH: func(_ context.Context, target SSHTarget, command string) SSHResult {
+			calls++
+			if calls == 1 && command == keyCheckCommand {
 				return SSHResult{}
 			}
+			if calls != 2 || !strings.Contains(command, "tmux list-sessions") {
+				t.Fatalf("unexpected SSH call %d: %s", calls, command)
+			}
+			if !target.ForcePTY || target.Identity != req.Identity || target.Jump != req.Jump ||
+				target.HostKeyPolicy != req.HostKeyPolicy {
+				t.Fatalf("wrong probe target: %+v", target)
+			}
+			return SSHResult{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\nlive:assh_bbbbbbbb\n" +
+				"live:assh_cccccccc1\nlive:assh_dddddddd\n__ASSH_LIVE_END__\nlive:assh_cccccccc\nSession ended.")}
 		},
 	}
 
 	result, err := service.Run(context.Background(), req)
-	if err != nil {
-		t.Fatalf("Run() error = %v", err)
+	if err != nil || !result.Reused || result.SID != newer.SID || calls != 2 {
+		t.Fatalf("wanted newest exact match from one probe, got %+v, %v, calls=%d", result, err, calls)
 	}
-	if result.SID != "bbbbbbbb" {
-		t.Fatalf("SID=%q want bbbbbbbb (newest live candidate)", result.SID)
-	}
-	if len(probed) != 1 || probed[0] != "bbbbbbbb" {
-		t.Fatalf("probes=%v want exactly [bbbbbbbb]", probed)
+}
+
+func TestReuseRejectsUnconfirmedProbe(t *testing.T) {
+	req := validRequest(t)
+	service := Service{}
+	for _, id := range []string{"aaaaaaaa", "bbbbbbbb"} {
+		if err := session.SaveRegistry(req.StateDir, liveEntry(req, id, time.Now().UTC())); err != nil {
+			t.Fatal(err)
+		}
+		for _, result := range []SSHResult{
+			{},
+			{Stdout: []byte("echo assh_session_alive\nassh_session_alive_extra\nSession ended.")},
+			{Stdout: []byte("assh_session_alive\nSession ended."), ExitCode: 255},
+			{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\n")},
+			{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\n__ASSH_LIVE_END__x\nSession ended.")},
+			{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\nSession ended.\n__ASSH_LIVE_END__")},
+			{Stdout: []byte("live:assh_aaaaaaaa\n__ASSH_LIVE_END__\n")},
+			{Stdout: []byte("__ASSH_LIVE_BEGIN__\nlive:assh_aaaaaaaa\n__ASSH_LIVE_END__\n"), ExitCode: 255},
+		} {
+			service.RunSSH = func(context.Context, SSHTarget, string) SSHResult { return result }
+			if got, ok := service.reuseSession(context.Background(), req, SSHTarget{}); ok {
+				t.Fatalf("reused %s after incomplete probe: %+v", got.SID, result)
+			}
+		}
 	}
 }
 
