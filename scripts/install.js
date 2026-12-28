@@ -20,6 +20,32 @@ function binaryPath(info) {
   return path.join(nativeDir, `assh${info.ext}`);
 }
 
+function linkNativeLauncher() {
+  // npm links bin/assh.js before postinstall. Only replace our installed copy,
+  // never npm's shared bin link, a checkout or a Windows/other manager's shim.
+  if (process.platform === 'win32' || !process.env.npm_config_user_agent?.startsWith('npm/') ||
+      !/\/node_modules\/(?:@[^/]+\/)?[^/]+$/.test(root) || fs.existsSync(path.join(root, '.git'))) {
+    return;
+  }
+
+  const launcher = path.join(root, pkg.bin.assh);
+  const temporary = `${launcher}.${process.pid}`;
+  try {
+    if (!fs.lstatSync(path.dirname(launcher)).isDirectory() || !fs.lstatSync(launcher).isFile()) {
+      return;
+    }
+    fs.symlinkSync('../native/assh', temporary);
+    try {
+      fs.renameSync(temporary, launcher);
+    } catch (error) {
+      fs.unlinkSync(temporary);
+      throw error;
+    }
+  } catch (error) {
+    console.warn(`Keeping the Node launcher: ${error.message}`);
+  }
+}
+
 function writeFakeExecutable(info) {
   ensureNativeDir();
   const body = process.platform === 'win32'
@@ -196,7 +222,7 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+main().then(linkNativeLauncher).catch((error) => {
   console.error(error.message);
   process.exit(1);
 });

@@ -40,6 +40,8 @@ assh read --id OUTPUT_ID
 
 The installer downloads the native CLI from [GitHub Releases](https://github.com/izzzzzi/agent-assh/releases) and checks SHA-256 against `checksums.txt`. For manual installation, verify the archive the same way, extract `assh` or `assh.exe` to a directory on `PATH` and run `assh version`. Both files come from the same release, so the check detects download corruption but cannot authenticate the release.
 
+After an npm install, run `assh` from `PATH`. On macOS and Linux the installer can replace `bin/assh.js` inside the installed package with a link to the native executable. In that case `node bin/assh.js` will fail. Run `npm pack` from a source checkout.
+
 Build from the repository root with Go 1.22 or later. Substitute `./assh-dev` for `assh` below. Add `.exe` on Windows. Without release metadata, `version` reads `dev`.
 
 ```bash
