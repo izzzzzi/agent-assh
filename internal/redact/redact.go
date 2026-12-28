@@ -6,10 +6,8 @@
 // an LLM agent's context or in the local output store; treat it as hygiene, not a
 // guarantee.
 //
-// All replacements are line-count-preserving: a redacted token never spans or
-// removes a newline. This keeps the pagination contract in state.OutputStore
-// (total_lines/offset/has_more, computed on stored lines) consistent before and
-// after redaction.
+// Pagination counts stored lines. A bearer token separated from its scheme
+// by a newline is masked together with the intervening whitespace.
 package redact
 
 import (
@@ -22,19 +20,21 @@ type pattern struct {
 	// repl is the replacement template; capture groups keep the non-secret
 	// context (key name, separator, URL user) around the masked value.
 	repl string
+	// Every match must contain a hint after lowercasing. Leave empty to always run the regexp.
+	hints []string
 }
 
-// patterns are precompiled at package init. Each regexp matches within a single
-// line (no newline in the class) so replacements preserve line count.
+// Keep the full input together. Whitespace in bearer tokens and assignments can span newlines.
 var patterns = []pattern{
 	// AWS access key id.
-	{regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), "[REDACTED:aws_key]"},
+	{regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), "[REDACTED:aws_key]", []string{"akia", "asia"}},
 	// JWT (three base64url segments).
-	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`), "[REDACTED:jwt]"},
+	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
+		"[REDACTED:jwt]", []string{"eyj"}},
 	// Bearer tokens in headers/log lines.
-	{regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{12,}`), "[REDACTED:bearer]"},
+	{regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{12,}`), "[REDACTED:bearer]", []string{"bearer"}},
 	// Password embedded in a URL: scheme://user:password@host.
-	{regexp.MustCompile(`(://[^\s:/@]+:)[^\s@/]+(@)`), "${1}[REDACTED:url_password]${2}"},
+	{regexp.MustCompile(`(://[^\s:/@]+:)[^\s@/]+(@)`), "${1}[REDACTED:url_password]${2}", []string{"://"}},
 	// key=value / key: value assignments for sensitive keys. The key may carry
 	// an identifier prefix (DB_PASSWORD, github.token) and a closing quote
 	// ("password": ...); it is preserved and only the value is masked.
@@ -42,10 +42,13 @@ var patterns = []pattern{
 		`secret[_-]?(?:access[_-]?)?key(?:[_-]?base)?|` +
 		`password|passwd|pwd|secret|token|api[_-]?key|` +
 		`access[_-]?key|private[_-]?key|client[_-]?secret)["']?)` +
-		`(\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"';,)]+)`), "${1}${2}[REDACTED:secret]"},
+		`(\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"';,)]+)`), "${1}${2}[REDACTED:secret]",
+		// Long s folds to ASCII s in (?i) and stays unchanged in ToLower.
+		[]string{"secret", "passw", "pwd", "token", "key", "\u017f"}},
 	// Provider tokens recognisable by prefix, wherever they appear.
 	{regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|` +
-		`xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})`), "[REDACTED:api_token]"},
+		`xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})`),
+		"[REDACTED:api_token]", []string{"gh", "github_pat_", "xox", "sk-", "aiza"}},
 }
 
 var (
@@ -59,8 +62,7 @@ type Result struct {
 	Count int
 }
 
-// Bytes redacts secrets in data, returning the masked copy and a Result. The line
-// count of the returned slice equals the line count of the input.
+// Bytes redacts secrets in data, returning the masked copy and a Result.
 func Bytes(data []byte) ([]byte, Result) {
 	if len(data) == 0 {
 		return data, Result{}
@@ -74,15 +76,38 @@ func String(s string) (string, Result) {
 	if s == "" {
 		return s, Result{}
 	}
-	count := 0
-	s, n := redactPEMBlocks(s)
-	count += n
+	s, count := redactPEMBlocks(s)
 
+	lower := strings.ToLower(s)
 	for _, p := range patterns {
-		count += len(p.re.FindAllStringIndex(s, -1))
-		s = p.re.ReplaceAllString(s, p.repl)
+		if !p.possible(lower) {
+			continue
+		}
+		matches := p.re.FindAllStringSubmatchIndex(s, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		count += len(matches)
+		out := make([]byte, 0, len(s))
+		start := 0
+		for _, m := range matches {
+			out = append(out, s[start:m[0]]...)
+			out = p.re.ExpandString(out, p.repl, s, m)
+			start = m[1]
+		}
+		s = string(append(out, s[start:]...))
+		lower = strings.ToLower(s)
 	}
 	return s, Result{Count: count}
+}
+
+func (p pattern) possible(lower string) bool {
+	for _, hint := range p.hints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return len(p.hints) == 0
 }
 
 // redactPEMBlocks masks every line of a PEM private-key block (the BEGIN/END
