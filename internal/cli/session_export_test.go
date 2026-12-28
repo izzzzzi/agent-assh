@@ -7,13 +7,107 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/izzzzzi/agent-assh/internal/session"
 	"github.com/izzzzzi/agent-assh/internal/state"
 	"github.com/izzzzzi/agent-assh/internal/transport"
 )
+
+func TestSessionExportFetchBatchesCompletedOutputs(t *testing.T) {
+	if _, err := exec.LookPath("tar"); runtime.GOOS == "windows" || err != nil {
+		t.Skip("requires a POSIX shell and tar")
+	}
+	const sid = "abcdef12"
+	writeTestSessionRegistry(t, sid)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".assh", "sessions", sid)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := session.NextSeq(stateBaseDir(), sid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := strings.Repeat("x\r\n", 1000)
+	for name, data := range map[string]string{
+		"1.rc": "0\n", "1.out": first + "last", "1.err": "",
+		"2.rc": "7\n", "2.out": "\n", "2.err": "pass" + "word=private-value\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setMockSSH(t, `echo called >> "$HOME/calls"; for arg; do :; done; exec sh -c "$arg"`)
+	args := []string{"session", "export", "--fetch", "-s", sid}
+	got := executeSessionJSON(t, args)
+	if calls, err := os.ReadFile(filepath.Join(home, "calls")); err != nil || string(calls) != "called\n" {
+		t.Fatalf("SSH calls = %q, err = %v", calls, err)
+	}
+	pages, err := state.NewSessionOutputStore(stateBaseDir()).List(sid)
+	if err != nil || len(pages) != 5 || pages[0].TotalLines != 0 || pages[1].Content != first ||
+		pages[2].Offset != 1000 || pages[2].TotalLines != 1001 || pages[2].Content != "last" ||
+		!strings.Contains(pages[3].Content, "[REDACTED:secret]") || pages[4].Content != "\n" {
+		t.Fatalf("incorrect cached pages: %+v, %v", pages, err)
+	}
+	files := readCLITarGz(t, got["archive"].(string))
+	if !strings.Contains(files["outputs/seq-1-stdout-offset-1000-limit-1000.json"], `"content": "last"`) {
+		t.Fatal("missing last page in exported archive")
+	}
+	for _, tc := range []struct{ file, code, message string }{
+		{"2.err", "output_not_found", "missing seq 2 stderr"},
+		{"2.rc", "command_failed", "could not fetch completed seq 2 (stdout)"},
+	} {
+		if err := os.Remove(filepath.Join(dir, tc.file)); err != nil {
+			t.Fatal(err)
+		}
+		if got := executeSessionJSONError(t, args); got["error"] != tc.code || got["message"] != tc.message {
+			t.Fatalf("missing %s: %v", tc.file, got)
+		}
+	}
+}
+
+func TestExportRejectsMalformedBatches(t *testing.T) {
+	const sid = "abcdef12"
+	batch := func(first tar.Header) []byte {
+		var b bytes.Buffer
+		tw := tar.NewWriter(&b)
+		if err := tw.WriteHeader(&first); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: "1.err", Size: 1024}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(make([]byte, 1024)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	data := batch(tar.Header{Name: "1.out"})
+	if len(parseExportBatch(sid, 1, 1, data)) != 2 {
+		t.Fatal("valid archive rejected")
+	}
+	for name, invalid := range map[string][]byte{
+		"missing trailer": data[:len(data)-1024],
+		"extra data":      append(data, data...),
+		"wrong order":     batch(tar.Header{Name: "1.err"}),
+		"traversal":       batch(tar.Header{Name: "../1.out"}),
+		"symlink":         batch(tar.Header{Name: "1.out", Typeflag: tar.TypeSymlink, Linkname: "1.err"}),
+	} {
+		if parseExportBatch(sid, 1, 1, invalid) != nil {
+			t.Fatalf("accepted %s", name)
+		}
+	}
+}
 
 func TestSessionExportRejectsUnknownSession(t *testing.T) {
 	t.Setenv("ASSH_STATE_DIR", t.TempDir())
