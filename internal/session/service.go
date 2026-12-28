@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -179,7 +180,7 @@ func ReadRemoteCommand(sid string, seq int, stream string, offset int, limit int
 	if stream != "stdout" && stream != "stderr" {
 		return "", errors.New("invalid stream")
 	}
-	if offset < 0 || offset == int(^uint(0)>>1) || limit < 1 {
+	if offset < 0 || offset == math.MaxInt || limit < 1 {
 		return "", errors.New("invalid pagination")
 	}
 
@@ -189,12 +190,42 @@ func ReadRemoteCommand(sid string, seq int, stream string, offset int, limit int
 	}
 	base := sessionDir(sid) + "/" + strconv.Itoa(seq)
 	file := base + "." + ext
-	start := offset + 1
+	skip := strconv.Itoa(offset)
+	end := strconv.Itoa(offset + min(limit, math.MaxInt-offset))
+	forward := "head -n " + end + ` "$f"`
+	if offset > 0 {
+		// Limit input first so tail reads to EOF. FD 3 reports head failures
+		// separately from the page on FD 4, including on shells without pipefail.
+		forward = `{ err=$( { { ` + forward + ` || echo failed >&3; } | tail -n +` +
+			strconv.Itoa(offset+1) + ` >&4; } 3>&1 ); } 4>&1 && test -z "$err"`
+	}
+	// BSD tail scans the prefix byte by byte for +N. Count before seeking
+	// from EOF: background writers can outlive .rc and invalidate .lines.
 	return "test -f " + file + " || { echo __ASSH_NOT_FOUND__; exit 0; }; " +
 		"rc=''; if test -s " + base + ".rc; then read -r rc < " + base + ".rc || exit 3; fi; " +
-		"if test -s " + file + ".lines; then total=$(cat " + file + ".lines); else " +
-		"total=$(" + lineCountCommand() + " " + file + ") || exit 3; fi; " +
-		"tail -n +" + strconv.Itoa(start) + " " + file + " | head -n " + strconv.Itoa(limit) + "; " +
+		"f=" + file + "; total=''; size=''; small=0; " +
+		`if test -n "$rc" && test -s "$f.lines" && ! test "$f" -nt "$f.lines"; then ` +
+		`read -r total < "$f.lines" || total=''; fi; ` +
+		`case "$total" in ''|*[!0123456789]*|0*) total=0;; esac; ` +
+		`if test "${#total}" -gt 18 || test "$total" -le ` + end + `; then ` +
+		`set -- $(wc -lc < "$f" && echo ok); test "$3" = ok || exit 3; total=$1; size=$2; ` +
+		// For small files allow one partial row until the final byte is checked below.
+		`if test -n "$rc" && test "$size" -gt 0 && test "$size" -le 262144 && command -v od >/dev/null; then ` +
+		`small=1; total=$((total+1)); ` +
+		// Two extra LFs mark a successful tail, even if a failed read already emitted one LF.
+		`elif test "$size" -gt 0; then lf=$({ tail -c 1 "$f" && printf '\n\n'; } | wc -l) || exit 3; ` +
+		`if test "$lf" -eq 2; then total=$((total+1)); else test "$lf" -eq 3 || exit 3; fi; fi; fi; ` +
+		// BusyBox lacks --lines and may silently truncate long lines when seeking from EOF.
+		`if test "$total" -le ` + skip + `; then :; ` +
+		`elif test "$small" = 0 && test -n "$rc" && test "$total" -le ` + end + ` && ` +
+		`tail --lines=1 </dev/null >/dev/null 2>&1; then ` +
+		`left=$((total-` + skip + `)); tail -n "$left" "$f" || exit 3; else ` + forward + ` || exit 3; fi; ` +
+		// Verify even empty pages. A newline appended during the probe changes the count.
+		`if test "$small" = 1; then ` +
+		`set -- $(od -An -tu1 -j "$((size-1))" -N 2 "$f" && echo ok); test "$2" = ok || exit 3; ` +
+		`test "$1" != 10 || total=$((total-1)); ` +
+		`elif test -n "$size" && { test -n "$rc" || test "$total" -le ` + skip + `; }; then ` +
+		`after=$(wc -c < "$f") && test "$after" -eq "$size" || exit 3; fi; ` +
 		"printf '\\n__ASSH_TOTAL_LINES__=%s:%s\\n' \"$total\" \"$rc\"", nil
 }
 
