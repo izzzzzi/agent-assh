@@ -2,6 +2,10 @@ package session
 
 import (
 	"encoding/json"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -210,11 +214,88 @@ func TestReadRemoteCommandBuildsPagedRead(t *testing.T) {
 		"~/.assh/sessions/abcdef12/3.err",
 		"__ASSH_NOT_FOUND__",
 		"tail -n +5",
+		"tail --lines=1",
+		"tail -n \"$left\"",
 		"head -n 10",
 		"__ASSH_TOTAL_LINES__",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("ReadRemoteCommand() = %q, want to contain %q", got, want)
+		}
+	}
+}
+
+func TestReadRemoteCommandPages(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	dir = filepath.Join(dir, ".assh", "sessions", "abcdef12")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		name, data, lines, rc string
+		offset, limit         int
+		want                  string
+	}{
+		{"last", "a\nb\r\n\nc\x00", "4", "7\n", 1, 3, "b\r\n\nc\x00\n__ASSH_TOTAL_LINES__=4:7\n"},
+		{"first stale count", "a\nb\nc\n", "1", "0\n", 0, 2, "a\nb\n\n__ASSH_TOTAL_LINES__=3:0\n"},
+		{"appended", "a\nb\nc\n", "2", "0\n", 1, 1, "b\n\n__ASSH_TOTAL_LINES__=3:0\n"},
+		{"late append", strings.Repeat("1234567\n", 32768) + "a\nb\nc", "32770", "0\n",
+			32768, 2, "a\nb\n\n__ASSH_TOTAL_LINES__=32771:0\n"},
+		{"wrong count", "a\nb\nc\n", "4", "0\n", 2, 2, "c\n\n__ASSH_TOTAL_LINES__=3:0\n"},
+		{"bad cache", "a\nb\n", "1+2", "0\n", 1, 1, "b\n\n__ASSH_TOTAL_LINES__=2:0\n"},
+		{"running", "a\nb\nc", "2", "", 1, 3, "b\nc\n__ASSH_TOTAL_LINES__=3:\n"},
+		{"past end", "a\n", "1", "0\n", math.MaxInt - 1, 4, "\n__ASSH_TOTAL_LINES__=1:0\n"},
+	} {
+		write("1.out", tt.data)
+		write("1.out.lines", tt.lines+"\n")
+		write("1.rc", tt.rc)
+		cmd, err := ReadRemoteCommand("abcdef12", 1, "stdout", tt.offset, tt.limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := exec.Command("sh", "-c", cmd).CombinedOutput(); err != nil || string(got) != tt.want {
+			t.Fatalf("%s: read = %q, %v, want %q", tt.name, got, err, tt.want)
+		}
+	}
+
+	write("2.out", "a\nb\n")
+	write("2.rc", "0\n")
+	cmd, err := ReadRemoteCommand("abcdef12", 2, "stdout", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, partial := range []string{"", `printf '\n'; `} {
+		fail := `tail() { if test "$1" = -c; then ` + partial + `return 73; fi; command tail "$@"; }; `
+		proc := exec.Command("sh", "-c", fail+cmd)
+		if got, err := proc.CombinedOutput(); err == nil || proc.ProcessState.ExitCode() != 3 || len(got) != 0 {
+			t.Fatalf("tail -c failure with %q returned %q, %v", partial, got, err)
+		}
+	}
+	failWC := `tail() { case "$1" in --lines=1) return 0;; -n) printf 'c\n' >> "$3";; esac; command tail "$@"; }; ` +
+		`wc() { if test "$1" = -c; then printf '4\n'; return 73; fi; command wc "$@"; }; `
+	proc := exec.Command("sh", "-c", failWC+cmd)
+	if got, err := proc.CombinedOutput(); err == nil || proc.ProcessState.ExitCode() != 3 || string(got) != "c\n" {
+		t.Fatalf("wc -c failure after append returned %q, %v", got, err)
+	}
+	write("2.out", "a\nb\n")
+	cmd, err = ReadRemoteCommand("abcdef12", 2, "stdout", 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, probe := range []string{`printf '10\n'; return 73`, `printf '10 88\n'`, `:`} {
+		proc := exec.Command("sh", "-c", `od() { `+probe+`; }; `+cmd)
+		if got, err := proc.CombinedOutput(); err == nil || proc.ProcessState.ExitCode() != 3 || string(got) != "b\n" {
+			t.Fatalf("od probe %q returned %q, %v", probe, got, err)
 		}
 	}
 }

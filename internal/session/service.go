@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -198,7 +199,7 @@ func ReadRemoteCommand(sid string, seq int, stream string, offset int, limit int
 	if stream != "stdout" && stream != "stderr" {
 		return "", errors.New("invalid stream")
 	}
-	if offset < 0 || offset == int(^uint(0)>>1) || limit < 1 {
+	if offset < 0 || offset == math.MaxInt || limit < 1 {
 		return "", errors.New("invalid pagination")
 	}
 
@@ -208,12 +209,35 @@ func ReadRemoteCommand(sid string, seq int, stream string, offset int, limit int
 	}
 	base := sessionDir(sid) + "/" + strconv.Itoa(seq)
 	file := base + "." + ext
-	start := offset + 1
+	skip := strconv.Itoa(offset)
+	start := strconv.Itoa(offset + 1)
+	end := strconv.Itoa(offset + min(limit, math.MaxInt-offset))
+	// BSD tail scans the prefix byte by byte for +N. Count before seeking
+	// from EOF: background writers can outlive .rc and invalidate .lines.
 	return "test -f " + file + " || { echo __ASSH_NOT_FOUND__; exit 0; }; " +
 		"rc=''; if test -s " + base + ".rc; then read -r rc < " + base + ".rc || exit 3; fi; " +
-		"if test -s " + file + ".lines; then total=$(cat " + file + ".lines); else " +
-		"total=$(" + lineCountCommand() + " " + file + ") || exit 3; fi; " +
-		"tail -n +" + strconv.Itoa(start) + " " + file + " | head -n " + strconv.Itoa(limit) + "; " +
+		"f=" + file + "; total=''; served=0; " +
+		`if test -n "$rc" && test -s "$f.lines" && ! test "$f" -nt "$f.lines"; then ` +
+		`read -r total < "$f.lines" || total=''; fi; ` +
+		`case "$total" in ''|*[!0123456789]*|0*) total=0;; esac; ` +
+		`if test "${#total}" -gt 18 || test "$total" -le ` + end + `; then ` +
+		`set -- $(wc -lc < "$f" && echo ok); test "$3" = ok || exit 3; total=$1; ` +
+		// If even a partial line fits, small files are cheaper to read forward.
+		// Probe one byte past the expected end so a concurrent append fails the read.
+		`if test -n "$rc" && test "$total" -lt ` + end + ` && test "$2" -gt 0 && test "$2" -le 262144 ` +
+		`&& command -v od >/dev/null; then ` +
+		`test "$total" -lt ` + skip + ` || tail -n +` + start + ` "$f" || exit 3; ` +
+		`set -- $(od -An -tu1 -j "$(($2-1))" -N 2 "$f" && echo ok); test "$2" = ok || exit 3; ` +
+		`test "$1" = 10 || total=$((total+1)); served=1; ` +
+		// Two extra LFs mark a successful tail, even if a failed read already emitted one LF.
+		`elif test "$2" -gt 0; then lf=$({ tail -c 1 "$f" && printf '\n\n'; } | wc -l) || exit 3; ` +
+		`if test "$lf" -eq 2; then total=$((total+1)); else test "$lf" -eq 3 || exit 3; fi; fi; fi; ` +
+		// BusyBox lacks --lines and may silently truncate long lines when seeking from EOF.
+		`if test "$served" = 1 || test "$total" -le ` + skip + `; then :; ` +
+		`elif test -n "$rc" && test "$total" -le ` + end + ` && tail --lines=1 </dev/null >/dev/null 2>&1; then ` +
+		`left=$((total-` + skip + `)); tail -n "$left" "$f" || exit 3; ` +
+		`after=$(wc -c < "$f") && test "$after" -eq "$2" || exit 3; else ` +
+		"tail -n +" + start + ` "$f" | head -n ` + strconv.Itoa(limit) + "; fi; " +
 		"printf '\\n__ASSH_TOTAL_LINES__=%s:%s\\n' \"$total\" \"$rc\"", nil
 }
 
