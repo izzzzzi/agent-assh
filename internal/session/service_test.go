@@ -368,7 +368,7 @@ func TestAliveRemoteCommandDistinguishesTmuxFromSession(t *testing.T) {
 	for _, want := range []string{
 		"command -v tmux",
 		"exit 127",
-		"tmux has-session -t 'assh_aabbccdd'",
+		"tmux has-session -t '=assh_aabbccdd'",
 		"exit 3",
 		"assh_session_alive",
 	} {
