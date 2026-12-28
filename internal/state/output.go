@@ -2,6 +2,7 @@ package state
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -88,32 +89,46 @@ func (s *OutputStore) Read(id, stream string, offset, limit int) (OutputPage, er
 		Offset: offset, Limit: limit, TotalLines: total, HasMore: total-offset > limit, Content: content}, nil
 }
 
-// ReadSlice lets even an enormous skipped line pass through a fixed-size buffer.
+// Count whole blocks and locate individual newlines only at the page boundaries.
 func readPage(src io.Reader, offset, limit int) (string, int, error) {
-	reader := bufio.NewReader(src)
+	reader := bufio.NewReaderSize(src, 64<<10)
 	var body strings.Builder
 	total := 0
 	partial := false
 	for {
-		part, err := reader.ReadSlice('\n')
-		if total >= offset && total-offset < limit {
-			body.Write(part)
-		}
-		if err == bufio.ErrBufferFull {
-			partial = true
-			continue
-		}
+		block, err := reader.Peek(reader.Size())
 		if err != nil && err != io.EOF {
 			return "", 0, err
 		}
-		if len(part) > 0 || partial {
-			total++
+		if len(block) > 0 {
+			next := total + bytes.Count(block, []byte{'\n'})
+			if next >= offset && total-offset < limit {
+				start := afterNewlines(block, offset-total)
+				end := len(block)
+				if next-offset >= limit {
+					end = afterNewlines(block, limit-(total-offset))
+				}
+				body.Write(block[start:end])
+			}
+			total = next
+			partial = block[len(block)-1] != '\n'
 		}
 		if err == io.EOF {
+			if partial {
+				total++
+			}
 			return body.String(), total, nil
 		}
-		partial = false
+		_, _ = reader.Discard(len(block))
 	}
+}
+
+func afterNewlines(block []byte, n int) int {
+	pos := 0
+	for ; n > 0; n-- {
+		pos += bytes.IndexByte(block[pos:], '\n') + 1
+	}
+	return pos
 }
 
 func (s *OutputStore) path(id, stream string) string {
