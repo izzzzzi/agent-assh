@@ -1,7 +1,9 @@
 package audit
 
 import (
+	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -120,12 +122,14 @@ func TestReadMissingAndEmptyFilesReturnEmptySlice(t *testing.T) {
 
 func TestReadMalformedJSONLReturnsError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
-	if err := os.WriteFile(path, []byte("{bad json}\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("{bad json}\n{}\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 
-	if _, err := Read(path, Filter{}); err == nil {
-		t.Fatalf("expected error")
+	for _, last := range []int{0, 1} {
+		if _, err := Read(path, Filter{Last: last}); err == nil {
+			t.Fatalf("Last=%d: expected error for malformed first entry", last)
+		}
 	}
 }
 
@@ -223,16 +227,35 @@ func TestReadLastStreamsLargeFile(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 
-	got, err := Read(path, Filter{Last: 3})
-	if err != nil {
-		t.Fatalf("Read() error = %v", err)
+	for _, last := range []int{1, 3, 4, total, math.MaxInt} {
+		got, err := Read(path, Filter{Last: last})
+		if err != nil {
+			t.Fatalf("Last=%d: Read() error = %v", last, err)
+		}
+		want := min(last, total)
+		if len(got) != want {
+			t.Fatalf("Last=%d: got %d events, want %d", last, len(got), want)
+		}
+		for i, event := range got {
+			if event.ExitCode != total-want+i {
+				t.Fatalf("Last=%d: event %d has ExitCode %d, want %d", last, i, event.ExitCode, total-want+i)
+			}
+		}
 	}
-	if len(got) != 3 {
-		t.Fatalf("Read() returned %d events, want 3", len(got))
+}
+
+func BenchmarkReadLast(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "audit.jsonl")
+	line := []byte(`{"ts":"2026-01-03T01:02:03Z","action":"read","host":"test","raw_lines":100,"served_lines":50}` + "\n")
+	if err := os.WriteFile(path, bytes.Repeat(line, 10000), 0o600); err != nil {
+		b.Fatal(err)
 	}
-	for i, event := range got {
-		if event.ExitCode != total-3+i {
-			t.Fatalf("event %d has ExitCode %d, want %d", i, event.ExitCode, total-3+i)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got, err := Read(path, Filter{Last: 4000})
+		if err != nil || len(got) != 4000 {
+			b.Fatalf("Read() returned %d events, err = %v", len(got), err)
 		}
 	}
 }
